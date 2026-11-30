@@ -1056,7 +1056,8 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
 # Compound text is ISO 2022: GL is ASCII, GR starts as the ISO 8859-1 right
 # half and escape sequences designate other sets into GR. These are the GR
 # designations X libraries emit, mapped to the Python codec that decodes
-# ASCII plus that right half. Anything not listed falls back to ISO 8859-1.
+# ASCII plus that right half. Any other designation into GR (ESC ) F, ESC $ - F,
+# or a final byte not listed here) sets GR back to ISO 8859-1.
 _COMPOUND_TEXT_96_SETS = {
     b'A': 'iso8859-1',      b'B': 'iso8859-2',      b'C': 'iso8859-3',
     b'D': 'iso8859-4',      b'F': 'iso8859-7',      b'G': 'iso8859-6',
@@ -1068,16 +1069,51 @@ _COMPOUND_TEXT_94N_SETS = {
     b'B': 'euc_jp',         # JIS X 0208 in GR
     b'C': 'euc_kr',         # KS C 5601 in GR
 }
+# The intermediate bytes of a designation into GR mapped to its table above;
+# ESC ) F (94 characters) and ESC $ - F (96^N) have no table
+_COMPOUND_TEXT_GR_SETS = {
+    b'-':   _COMPOUND_TEXT_96_SETS,
+    b'$)':  _COMPOUND_TEXT_94N_SETS,
+}
+# Any designation into GR: optional $, then ) or -, more intermediates, final byte
+_COMPOUND_TEXT_GR_DESIGNATION = re.compile(rb'\x1b\$?[)-][\x20-\x2f]*[\x30-\x7e]')
+# Longest extended segment encoding name looked up as a Python codec
+_COMPOUND_TEXT_MAX_SEGMENT_NAME = 64
 # An escape sequence (ESC, intermediate bytes, final byte) or a CSI direction sequence
 _COMPOUND_TEXT_CONTROL = re.compile(rb'\x1b[\x20-\x2f]*[\x30-\x7e]|\x9b[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]')
 
 
+def _decode_compound_text_segment(header_and_data: bytes):
+    """
+    Decode the part of an extended segment (ESC % / F M L ...) after its two
+    length bytes: the encoding name, STX, then the data. The data is decoded
+    by the named encoding if Python has a text codec of that name, otherwise
+    as ISO 8859-1. Without an STX the segment is all header and gives ''.
+    """
+    stx = header_and_data.find(b'\x02')
+    if stx < 0:
+        return ''
+    name = header_and_data[:stx]
+    segment_data = header_and_data[stx + 1:]
+    if 0 < len(name) <= _COMPOUND_TEXT_MAX_SEGMENT_NAME and name.isascii():
+        try:
+            return segment_data.decode(name.decode('ascii'), 'replace')
+        except (LookupError, UnicodeError, ValueError):
+            pass
+    return segment_data.decode('iso8859-1')
+
+
 def _decode_compound_text(data: bytes):
     """
-    Best-effort COMPOUND_TEXT decoder that never raises. Handles the ISO 8859
-    and EUC-style sets designated into GR, and UTF-8 extended segments
-    (ESC % G ... ESC % @). Other escape sequences are dropped, and bytes in
-    a set it does not know are read as ISO 8859-1.
+    Best-effort COMPOUND_TEXT decoder that never raises. GR starts as ISO
+    8859-1; the ISO 8859 and EUC-style sets listed above are decoded when
+    designated into GR, and any other designation into GR sets it back to
+    ISO 8859-1. UTF-8 segments (ESC % G ... ESC % @) are decoded as UTF-8.
+    Extended segments (ESC % / F M L name STX data) are cut to their declared
+    length (or the end of the data), their header is dropped, and their data
+    is decoded by the named encoding if Python knows it, else as ISO 8859-1.
+    Designations into GL (ESC ( F, ESC $ ( F, ESC $ F) and all other escape
+    and CSI sequences are dropped, so GL bytes always read as ASCII.
     """
     if b'\x1b' not in data and b'\x9b' not in data:
         return data.decode('iso8859-1')
@@ -1099,10 +1135,18 @@ def _decode_compound_text(data: bytes):
                 utf8_end = len(data)
             pieces.append(data[pos:utf8_end].decode('utf-8', 'replace'))
             pos = utf8_end + 3
-        elif sequence[:2] == b'\x1b-':
-            gr_encoding = _COMPOUND_TEXT_96_SETS.get(sequence[2:], 'iso8859-1')
-        elif sequence[:3] == b'\x1b$)':
-            gr_encoding = _COMPOUND_TEXT_94N_SETS.get(sequence[3:], 'iso8859-1')
+        elif sequence[:3] == b'\x1b%/':
+            # Extended segment: two length bytes (7 bits each, high bit set), then
+            # that many bytes of name, STX and data. A length past the end is cut.
+            if pos + 2 > len(data):
+                break
+            length = ((data[pos] & 0x7f) << 7) | (data[pos + 1] & 0x7f)
+            segment_end = min(pos + 2 + length, len(data))
+            pieces.append(_decode_compound_text_segment(data[pos + 2:segment_end]))
+            pos = segment_end
+        elif _COMPOUND_TEXT_GR_DESIGNATION.fullmatch(sequence):
+            sets = _COMPOUND_TEXT_GR_SETS.get(sequence[1:-1], {})
+            gr_encoding = sets.get(sequence[-1:], 'iso8859-1')
     return ''.join(pieces)
 
 

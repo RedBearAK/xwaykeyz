@@ -311,6 +311,71 @@ def test_x11_focus_proxy_walk_and_single_read():
     assert ctx == {'wm_class': '', 'wm_name': '', 'wndw_ctxt_error': False}, ctx
 
 
+def test_compound_text_unknown_gr_designations_reset_to_latin1():
+    """Any designation into GR not in the tables sets GR back to ISO 8859-1."""
+    cases = [
+        # ESC ) F, a 94-character set (here JIS X 0201 katakana) after JIS X 0208
+        (b'\x1b$)B\xc6\xfc\x1b)I\xb1\xb2',                   '日±²'),
+        # ESC - F with a final byte not in the table, after ISO 8859-2
+        (b'\x1b-B\xb1\x1b-Z\xb1',                             'ą±'),
+        # ESC $ ) F with a final byte not in the table, after JIS X 0208
+        (b'\x1b$)B\xc6\xfc\x1b$)Z\xc6\xfc',                   '日Æü'),
+        # ESC $ - F, a 96^N set, after ISO 8859-5
+        (b'\x1b-L\xbf\x1b$-A\xbf',                            'П¿'),
+        # More intermediates after the designator are still a GR designation
+        (b'\x1b-L\xbf\x1b) A\xbf',                            'П¿'),
+        # A known designation after an unknown one still applies
+        (b'\x1b)I\xb1\x1b-L\xbf',                             '±П'),
+    ]
+    for data, expected in cases:
+        assert _decode_compound_text(data) == expected, (data, _decode_compound_text(data))
+
+
+def test_compound_text_gl_designations_are_dropped():
+    """Designations into GL change nothing: GL stays ASCII, GR keeps its set."""
+    cases = [
+        (b'\x1b-L\xbf\x1b(Bab\xbf',                           'ПabП'),
+        (b'\x1b-L\xbf\x1b(Jab\xbf',                           'ПabП'),
+        (b'\x1b-L\xbf\x1b$(Bab\xbf',                          'ПabП'),
+        (b'\x1b-L\xbf\x1b$Bab\xbf',                           'ПabП'),
+    ]
+    for data, expected in cases:
+        assert _decode_compound_text(data) == expected, (data, _decode_compound_text(data))
+
+
+def test_compound_text_extended_segments():
+    """ESC % / F M L name STX data: the header is dropped and the data decoded by name."""
+    cases = [
+        # Empty segment (length 11 covers the name and STX); later bytes are GR latin-1
+        (b'\x1b%/1\x80\x8biso8859-14\x02\xa1x',                 '¡x'),
+        # Length 13 covers two data bytes, decoded as ISO 8859-14
+        (b'\x1b%/1\x80\x8diso8859-14\x02\xa1x\xa1',             'Ḃx¡'),
+        # A name Python does not know: the data reads as ISO 8859-1
+        (b'\x1b%/1\x80\x88big5-0\x02\xa1x',                     '¡x'),
+        # A codec that is not a text encoding, or rejects 'replace': ISO 8859-1
+        (b'\x1b%/1\x80\x88base64\x02\xa1x',                     '¡x'),
+        (b'\x1b%/1\x80\x86idna\x02\xa1x',                       '¡x'),
+        # A name longer than the lookup bound is not looked up
+        (b'\x1b%/1\x80\xc3' + b'u' * 65 + b'\x02\xa1',             '¡'),
+        # The segment's data is not parsed for escapes or CSI
+        (b'\x1b%/1\x80\x8fiso8859-1\x02\x1b-L\x9b\xbf\xbf',       '\x1b-L\x9b¿¿'),
+        # Two-byte length: (0x81 & 0x7f) << 7 | (0x80 & 0x7f) is 128
+        (b'\x1b%/1\x81\x80utf-8\x02' + 'é'.encode() * 61 + b'z' + b'\xbf',
+            'é' * 61 + 'z¿'),
+        # The length lies past the end: cut at the end, nothing read beyond
+        (b'\x1b%/1\xff\xffiso8859-14\x02\xa1x',                 'Ḃx'),
+        # No STX within the declared length: all header, dropped
+        (b'\x1b%/1\x80\x84abcd\xa1',                             '¡'),
+        # The header itself is cut off
+        (b'ab\x1b%/1\x80',                                       'ab'),
+        (b'ab\x1b%/1',                                           'ab'),
+        # GR set in effect before the segment is kept after it
+        (b'\x1b-L\xbf\x1b%/1\x80\x87ascii\x02\xbf\xbf',          'П�П'),
+    ]
+    for data, expected in cases:
+        assert _decode_compound_text(data) == expected, (data, _decode_compound_text(data))
+
+
 def test_compound_text_decoder():
     """Known designations decode; anything else decodes without raising."""
     cases = [
@@ -328,7 +393,7 @@ def test_compound_text_decoder():
     for data, expected in cases:
         assert _decode_compound_text(data) == expected, (data, _decode_compound_text(data))
     rng = random.Random(20261129)
-    alphabet = b'\x1b\x9b%$)(-@GABCLZ]1\xe9\xff\xc6\xfc a'
+    alphabet = b'\x1b\x9b%$)(-@GABCLZ]1/\x02\x80\x81\xe9\xff\xc6\xfc a'
     for _ in range(5000):
         data = bytes(rng.choice(alphabet) for _ in range(rng.randint(0, 12)))
         assert type(_decode_compound_text(data)) is str, data
@@ -556,6 +621,9 @@ def main():
         test_x11_log_once_memory_is_bounded,
         test_x11_read_errors_do_not_escape,
         test_x11_focus_proxy_walk_and_single_read,
+        test_compound_text_unknown_gr_designations_reset_to_latin1,
+        test_compound_text_gl_designations_are_dropped,
+        test_compound_text_extended_segments,
         test_compound_text_decoder,
         test_key_context_coerces_provider_values_to_str,
         test_key_context_bytes_title_matches_without_raising,
