@@ -14,6 +14,8 @@ make a key press disappear or make matching raise.
   other types become the existing error strings, so matchers only see str.
 - The Hyprland IPC socket path reads the whole reply (a long non-ASCII title
   used to be cut at 1024 bytes inside a character) and decodes it leniently.
+- The dispatch guard's first-failure message says the event was dropped,
+  not that dispatch is disabled until a restart.
 
 Fake Xlib objects stand in for the X server: no display needed, but
 python-xlib must be importable. Runnable standalone (accumulates a score in
@@ -32,6 +34,7 @@ from Xlib import X, Xatom
 from Xlib.error import BadWindow
 
 from xwaykeyz.config_api import matchProps
+from xwaykeyz.lib import conditional_guard as guard
 from xwaykeyz.lib import window_context as wc_mod
 from xwaykeyz.lib.key_context import KeyContext
 from xwaykeyz.lib.window_context import (
@@ -464,6 +467,30 @@ def test_hyprland_ipc_invalid_utf8_and_bound():
     assert sum(provider.sock.recv_sizes) == 64, provider.sock.recv_sizes
 
 
+# ---------------------------------------------------------------------------
+# Dispatch guard message
+# ---------------------------------------------------------------------------
+
+def test_dispatch_failure_message_says_event_dropped():
+    """'event dispatch' failures say what happens; conditional kinds keep their text."""
+    guard_log = []
+    saved_error = guard.error
+    guard.error = lambda *args, **kw: guard_log.append(' '.join(str(a) for a in args))
+    try:
+        guard.reset_broken_conditionals()
+        guard.report_failure('event dispatch', 'ValueError at probe.py:1', ValueError('probe'))
+        dispatch_lines = list(guard_log)
+        guard_log.clear()
+        guard.report_failure('keymap', 'probe keymap', ValueError('probe'))
+        keymap_lines = list(guard_log)
+    finally:
+        guard.error = saved_error
+        guard.reset_broken_conditionals()
+    assert any('may not have reached the output' in l for l in dispatch_lines), dispatch_lines
+    assert not any('disabled' in l or 'restarted' in l for l in dispatch_lines), dispatch_lines
+    assert any('this keymap is disabled' in l for l in keymap_lines), keymap_lines
+
+
 def main():
     tests = [
         test_x11_invalid_utf8_title_is_replaced_not_raised,
@@ -480,6 +507,7 @@ def main():
         test_hyprland_ipc_reads_whole_reply_across_a_cut_character,
         test_hyprland_ipc_stops_at_complete_json_on_open_socket,
         test_hyprland_ipc_invalid_utf8_and_bound,
+        test_dispatch_failure_message_says_event_dropped,
     ]
     passed_cnt = 0
     for test in tests:
