@@ -656,6 +656,33 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.connect(f"/tmp/hypr/{HIS}/.socket.sock")
 
+    # Bound on the reply read from the IPC socket (a window title can be very long)
+    _MAX_IPC_REPLY_BYTES = 4 * 1024 * 1024
+
+    def _recv_ipc_reply(self):
+        """
+        Read the whole reply, not just the first 1024 bytes, which could end
+        inside a title or inside a multi-byte character. Hyprland closes the
+        connection after replying, so read until EOF; but stop as soon as the
+        data so far is a complete JSON document, so a server that keeps the
+        connection open cannot block the query once the reply is in.
+        """
+        chunks = []
+        size = 0
+        while size < self._MAX_IPC_REPLY_BYTES:
+            chunk = self.sock.recv(min(65536, self._MAX_IPC_REPLY_BYTES - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if chunk.rstrip().endswith(b'}'):
+                try:
+                    json.loads(b''.join(chunks).decode('utf-8', 'replace'))
+                    break
+                except ValueError:
+                    pass    # incomplete so far, keep reading
+        return b''.join(chunks)
+
     def get_active_wdw_ctx_hypr_ipc(self):
         """Get Hyprland window context using IPC socket (faster than shell commands)."""
         try:
@@ -670,8 +697,8 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
 
             command = "-j activewindow"  # Replace with the actual command
             self.sock.sendall(command.encode("utf-8"))
-            response: bytes     = self.sock.recv(1024)
-            wdw_info_str        = response.decode('utf-8')
+            response: bytes     = self._recv_ipc_reply()
+            wdw_info_str        = response.decode('utf-8', 'replace')
 
             # Check if the response is empty or not valid JSON
             if not wdw_info_str.strip():

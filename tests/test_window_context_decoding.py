@@ -12,6 +12,8 @@ make a key press disappear or make matching raise.
   works, and a fallback message is logged once per window, not per query.
 - KeyContext coerces every provider's result: bytes become text, None and
   other types become the existing error strings, so matchers only see str.
+- The Hyprland IPC socket path reads the whole reply (a long non-ASCII title
+  used to be cut at 1024 bytes inside a character) and decodes it leniently.
 
 Fake Xlib objects stand in for the X server: no display needed, but
 python-xlib must be importable. Runnable standalone (accumulates a score in
@@ -21,6 +23,7 @@ __version__ = '20261129'
 
 import os
 import sys
+import json
 import random
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
@@ -32,6 +35,7 @@ from xwaykeyz.config_api import matchProps
 from xwaykeyz.lib import window_context as wc_mod
 from xwaykeyz.lib.key_context import KeyContext
 from xwaykeyz.lib.window_context import (
+    Wl_Hyprland_WindowContext,
     Xorg_WindowContext,
     _decode_compound_text,
     _parse_wm_class,
@@ -378,6 +382,88 @@ def test_key_context_does_not_mutate_shared_error_context():
     assert wc_mod.NO_CONTEXT_WAS_ERROR == before
 
 
+# ---------------------------------------------------------------------------
+# Hyprland IPC socket
+# ---------------------------------------------------------------------------
+
+class FakeSocket:
+    """Hands out the reply in the given pieces; recv() past the end means EOF
+    if `closes`, otherwise the test fails (a real socket would block)."""
+    def __init__(self, pieces, closes=True):
+        self.pieces = list(pieces)
+        self.closes = closes
+        self.sent = []
+        self.recv_sizes = []
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+    def recv(self, size):
+        self.recv_sizes.append(size)
+        if not self.pieces:
+            assert self.closes, 'recv() called after a complete reply on an open socket'
+            return b''
+        piece = self.pieces.pop(0)
+        if len(piece) > size:
+            self.pieces.insert(0, piece[size:])
+            piece = piece[:size]
+        return piece
+
+    def close(self):
+        pass
+
+
+def hyprland_provider(sock):
+    provider = Wl_Hyprland_WindowContext.__new__(Wl_Hyprland_WindowContext)
+    provider.first_run = False
+    provider.sock = sock
+    provider.wm_class = None
+    provider.wm_name = None
+    return provider
+
+
+def hyprland_reply(title):
+    return json.dumps({'class': 'probeclass', 'title': title}, ensure_ascii=False).encode('utf-8')
+
+
+def test_hyprland_ipc_reads_whole_reply_across_a_cut_character():
+    """A reply longer than 1024 bytes, cut inside a character, decodes in full."""
+    prefix_len = len(hyprland_reply(''))
+    # Put a three-byte character across the 1024-byte boundary
+    title = 'a' * (1024 - prefix_len + 2 - 1) + '日本' * 200
+    reply = hyprland_reply(title)
+    try:
+        reply[:1024].decode('utf-8')
+        cut_inside = False
+    except UnicodeDecodeError:
+        cut_inside = True
+    assert cut_inside, 'test reply does not cut a character at 1024 bytes'
+    sock = FakeSocket([reply[:1024], reply[1024:]])
+    ctx = hyprland_provider(sock).get_active_wdw_ctx_hypr_ipc()
+    assert ctx == {'wm_class': 'probeclass', 'wm_name': title, 'wndw_ctxt_error': False}, ctx
+
+
+def test_hyprland_ipc_stops_at_complete_json_on_open_socket():
+    """A complete JSON reply ends the read even when the server keeps the socket open."""
+    reply = hyprland_reply('probe title }')
+    sock = FakeSocket([reply[:14], reply[14:]], closes=False)
+    ctx = hyprland_provider(sock).get_active_wdw_ctx_hypr_ipc()
+    assert ctx['wm_name'] == 'probe title }', ctx
+
+
+def test_hyprland_ipc_invalid_utf8_and_bound():
+    """Invalid bytes decode with replacement; the read stops at its bound."""
+    reply = b'{"class": "probeclass", "title": "bad \xff title"}'
+    ctx = hyprland_provider(FakeSocket([reply])).get_active_wdw_ctx_hypr_ipc()
+    assert ctx['wm_name'] == 'bad \ufffd title', ctx
+
+    provider = hyprland_provider(FakeSocket([b'x' * 100], closes=False))
+    provider._MAX_IPC_REPLY_BYTES = 64
+    ctx = provider.get_active_wdw_ctx_hypr_ipc()
+    assert ctx['wm_name'] == 'hyprIPC_no_window', ctx
+    assert sum(provider.sock.recv_sizes) == 64, provider.sock.recv_sizes
+
+
 def main():
     tests = [
         test_x11_invalid_utf8_title_is_replaced_not_raised,
@@ -391,6 +477,9 @@ def main():
         test_key_context_coerces_provider_values_to_str,
         test_key_context_bytes_title_matches_without_raising,
         test_key_context_does_not_mutate_shared_error_context,
+        test_hyprland_ipc_reads_whole_reply_across_a_cut_character,
+        test_hyprland_ipc_stops_at_complete_json_on_open_socket,
+        test_hyprland_ipc_invalid_utf8_and_bound,
     ]
     passed_cnt = 0
     for test in tests:
