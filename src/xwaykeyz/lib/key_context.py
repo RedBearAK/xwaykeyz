@@ -4,6 +4,7 @@ import traceback
 from ..models.key import Key
 from evdev import InputDevice
 from .conditional_guard import report_failure
+from .logger import debug
 from .window_context import WindowContextProviderInterface as WCPI, NO_CONTEXT_WAS_ERROR
 
 
@@ -70,6 +71,9 @@ class KeyContext:
             except Exception as exc:
                 # A provider that raises must not make the key disappear: treat it
                 # as no context, which passes keys through unmapped.
+                debug(f"KeyContext: window context lookup failed "
+                        f"('{exc.__class__.__name__}': '{exc}'), key passes through unmapped",
+                        ctx='CX')
                 _report_provider_failure(exc)
                 provider_ctx = NO_CONTEXT_WAS_ERROR
             self._X_ctx = _text_context(provider_ctx)

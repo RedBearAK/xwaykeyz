@@ -48,6 +48,7 @@ from xwaykeyz.models.action import PRESS, RELEASE
 from xwaykeyz.models.key import Key
 from xwaykeyz.output import setup_uinput
 from xwaykeyz.lib import conditional_guard as guard
+from xwaykeyz.lib import key_context as kc_mod
 from xwaykeyz.lib import window_context as wc_mod
 from xwaykeyz.lib.key_context import KeyContext
 from xwaykeyz.lib.window_context import (
@@ -574,7 +575,11 @@ def test_dispatch_failure_message_says_event_dropped():
 # ---------------------------------------------------------------------------
 
 class RaisingProvider:
+    def __init__(self):
+        self.calls = 0
+
     def get_window_context(self):
+        self.calls += 1
         return b'\xff'.decode('utf-8')
 
 
@@ -590,8 +595,12 @@ def test_raising_provider_passes_keys_through_unmapped():
     guard_log = []
     saved_error, saved_provider = guard.error, transform.window_context
     guard.error = lambda *args, **kw: guard_log.append(' '.join(str(a) for a in args))
+    debug_log = []
+    saved_debug = kc_mod.debug
+    kc_mod.debug = lambda *args, **kw: debug_log.append((' '.join(str(a) for a in args), kw))
     guard.reset_broken_conditionals()
-    transform.window_context = RaisingProvider()
+    provider = RaisingProvider()
+    transform.window_context = provider
     try:
         device = FakeDevice()
         for code, value in ((ecodes.KEY_LEFTCTRL, 1), (ecodes.KEY_A, 1), (ecodes.KEY_A, 0),
@@ -599,6 +608,7 @@ def test_raising_provider_passes_keys_through_unmapped():
             input_mod._dispatch_event(InputEvent(0, 0, ecodes.EV_KEY, code, value), device)
     finally:
         guard.error, transform.window_context = saved_error, saved_provider
+        kc_mod.debug = saved_debug
         broken = guard.get_broken_conditionals()
         guard.reset_broken_conditionals()
         reset_configuration()
@@ -608,8 +618,15 @@ def test_raising_provider_passes_keys_through_unmapped():
         (RELEASE, Key.LEFT_CTRL), (PRESS, Key.A), (RELEASE, Key.A),
     ], out.keys()
     assert list(broken) == [('window context', 'UnicodeDecodeError at test_window_context_decoding.py:%d'
-                             % (RaisingProvider.get_window_context.__code__.co_firstlineno + 1))], broken
+                             % (RaisingProvider.get_window_context.__code__.co_firstlineno + 2))], broken
     assert sum('passes through unmapped' in l for l in guard_log) == 1, guard_log
+    # Every failed lookup gets a debug line (verbose mode only), not just the first
+    assert provider.calls >= 2, provider.calls
+    assert len(debug_log) == provider.calls, (provider.calls, debug_log)
+    for line, kw in debug_log:
+        assert line.startswith("KeyContext: window context lookup failed ('UnicodeDecodeError': '"), line
+        assert line.endswith("'), key passes through unmapped"), line
+        assert kw == {'ctx': 'CX'}, kw
 
 
 def main():
