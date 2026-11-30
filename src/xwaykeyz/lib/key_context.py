@@ -3,6 +3,30 @@ from evdev import InputDevice
 from .window_context import WindowContextProviderInterface as WCPI, NO_CONTEXT_WAS_ERROR
 
 
+def _as_text(value):
+    """str stays as is, bytes become text with replacement, anything else
+    becomes "" (which the properties below turn into their error strings)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode('utf-8', 'replace')
+    return ""
+
+
+def _text_context(ctx):
+    """
+    Every provider's result enters here, once per query: make sure the matchers
+    only ever see str for wm_class and wm_name, whatever the provider returned.
+    """
+    if not isinstance(ctx, dict):
+        return NO_CONTEXT_WAS_ERROR
+    return {
+        "wm_class":         _as_text(ctx.get("wm_class")),
+        "wm_name":          _as_text(ctx.get("wm_name")),
+        "wndw_ctxt_error":  bool(ctx.get("wndw_ctxt_error", True)),
+    }
+
+
 class KeyContext:
     def __init__(self, device: InputDevice, window_context: WCPI):
         self._X_ctx = None
@@ -28,7 +52,7 @@ class KeyContext:
             return
         # Make sure that the window context provider is valid before query
         if self._win_ctx_provider is not None:
-            self._X_ctx = self._win_ctx_provider.get_window_context()
+            self._X_ctx = _text_context(self._win_ctx_provider.get_window_context())
         # No valid window context provider? Prevent crash, use context error
         else:
             self._X_ctx = NO_CONTEXT_WAS_ERROR

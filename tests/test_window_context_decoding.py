@@ -10,6 +10,8 @@ make a key press disappear or make matching raise.
   WM_CLASS typed UTF8_STRING or without a NUL separator. No exception from
   reading or decoding a property escapes, the FocusProxy parent walk still
   works, and a fallback message is logged once per window, not per query.
+- KeyContext coerces every provider's result: bytes become text, None and
+  other types become the existing error strings, so matchers only see str.
 
 Fake Xlib objects stand in for the X server: no display needed, but
 python-xlib must be importable. Runnable standalone (accumulates a score in
@@ -26,7 +28,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 from Xlib import X, Xatom
 from Xlib.error import BadWindow
 
+from xwaykeyz.config_api import matchProps
 from xwaykeyz.lib import window_context as wc_mod
+from xwaykeyz.lib.key_context import KeyContext
 from xwaykeyz.lib.window_context import (
     Xorg_WindowContext,
     _decode_compound_text,
@@ -310,6 +314,70 @@ def test_compound_text_decoder():
         assert type(_decode_compound_text(data)) is str, data
 
 
+# ---------------------------------------------------------------------------
+# KeyContext coercion
+# ---------------------------------------------------------------------------
+
+class FakeProvider:
+    def __init__(self, result):
+        self.result = result
+
+    def get_window_context(self):
+        return self.result
+
+
+class FakeDevice:
+    name = 'probe keyboard'
+
+    def leds(self):
+        return []
+
+
+def key_context_for(result):
+    return KeyContext(FakeDevice(), FakeProvider(result))
+
+
+def test_key_context_coerces_provider_values_to_str():
+    """bytes, None, other types, missing keys and a non-dict all give str."""
+    class_err = 'ERR: KeyContext: NoneType in wm_class'
+    name_err = 'ERR: KeyContext: NoneType in wm_name'
+    cases = [
+        ({'wm_class': 'probeclass', 'wm_name': 'probe', 'wndw_ctxt_error': False},
+            'probeclass', 'probe', False),
+        ({'wm_class': b'probeclass', 'wm_name': b'probe \xff', 'wndw_ctxt_error': False},
+            'probeclass', 'probe \ufffd', False),
+        ({'wm_class': bytearray(b'probeclass'), 'wm_name': None, 'wndw_ctxt_error': False},
+            'probeclass', name_err, False),
+        ({'wm_class': 42, 'wm_name': ['probe'], 'wndw_ctxt_error': False},
+            class_err, name_err, False),
+        ({'wm_class': 'probeclass'},
+            'probeclass', name_err, True),
+        (None, class_err, name_err, True),
+        ('probe', class_err, name_err, True),
+    ]
+    for result, wm_class, wm_name, ctx_error in cases:
+        ctx = key_context_for(result)
+        assert type(ctx.wm_class) is str and type(ctx.wm_name) is str, result
+        assert (ctx.wm_class, ctx.wm_name, ctx.wndw_ctxt_error) == (wm_class, wm_name, ctx_error), \
+            (result, ctx.wm_class, ctx.wm_name, ctx.wndw_ctxt_error)
+
+
+def test_key_context_bytes_title_matches_without_raising():
+    """A provider that returns bytes no longer makes matchProps(name=...) raise."""
+    ctx = key_context_for({'wm_class': b'probeclass', 'wm_name': b'probe title',
+                           'wndw_ctxt_error': False})
+    assert matchProps(name='probe')(ctx) is True
+    assert matchProps(clas='^probeclass$')(ctx) is True
+
+
+def test_key_context_does_not_mutate_shared_error_context():
+    """The shared NO_CONTEXT_WAS_ERROR dict passes through unchanged."""
+    before = dict(wc_mod.NO_CONTEXT_WAS_ERROR)
+    ctx = key_context_for(wc_mod.NO_CONTEXT_WAS_ERROR)
+    assert ctx.wndw_ctxt_error is True
+    assert wc_mod.NO_CONTEXT_WAS_ERROR == before
+
+
 def main():
     tests = [
         test_x11_invalid_utf8_title_is_replaced_not_raised,
@@ -320,6 +388,9 @@ def main():
         test_x11_read_errors_do_not_escape,
         test_x11_focus_proxy_walk_and_single_read,
         test_compound_text_decoder,
+        test_key_context_coerces_provider_values_to_str,
+        test_key_context_bytes_title_matches_without_raising,
+        test_key_context_does_not_mutate_shared_error_context,
     ]
     passed_cnt = 0
     for test in tests:
