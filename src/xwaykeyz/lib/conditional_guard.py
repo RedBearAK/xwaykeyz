@@ -132,6 +132,9 @@ def report_failure(kind: str, name: str, exc: Exception, conditional=None, where
             error(f'{LOG_PREFIX}: processing of this event stopped where it raised, so it '
                     f'may not have reached the output. Later events are still processed, '
                     f'and repeats of this failure are counted.')
+        elif kind == 'window context':
+            error(f'{LOG_PREFIX}: no window context for this key, so it passes through '
+                    f'unmapped, as do later keys while the error lasts. Repeats are counted.')
         else:
             error(f'{LOG_PREFIX}: this {kind} is disabled (treated as non-matching) '
                     f'until the config is fixed and the keymapper restarted.')

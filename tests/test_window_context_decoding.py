@@ -16,6 +16,8 @@ make a key press disappear or make matching raise.
   used to be cut at 1024 bytes inside a character) and decodes it leniently.
 - The dispatch guard's first-failure message says the event was dropped,
   not that dispatch is disabled until a restart.
+- A provider that raises makes keys pass through unmapped (the existing
+  no-context behaviour) instead of being dropped by the dispatch guard.
 
 Fake Xlib objects stand in for the X server: no display needed, but
 python-xlib must be importable. Runnable standalone (accumulates a score in
@@ -27,13 +29,24 @@ import os
 import sys
 import json
 import random
+import asyncio
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from Xlib import X, Xatom
 from Xlib.error import BadWindow
 
-from xwaykeyz.config_api import matchProps
+from evdev import InputEvent, ecodes
+
+from lib.uinput_stub import UInputStub
+
+from xwaykeyz import input as input_mod
+from xwaykeyz import transform
+from xwaykeyz.config_api import C, keymap, matchProps, reset_configuration
+from xwaykeyz.models.action import PRESS, RELEASE
+from xwaykeyz.models.key import Key
+from xwaykeyz.output import setup_uinput
 from xwaykeyz.lib import conditional_guard as guard
 from xwaykeyz.lib import window_context as wc_mod
 from xwaykeyz.lib.key_context import KeyContext
@@ -491,6 +504,49 @@ def test_dispatch_failure_message_says_event_dropped():
     assert any('this keymap is disabled' in l for l in keymap_lines), keymap_lines
 
 
+# ---------------------------------------------------------------------------
+# A raising provider passes keys through
+# ---------------------------------------------------------------------------
+
+class RaisingProvider:
+    def get_window_context(self):
+        return b'\xff'.decode('utf-8')
+
+
+def test_raising_provider_passes_keys_through_unmapped():
+    """Keys typed while the provider raises reach the output unmapped and paired."""
+    asyncio.set_event_loop(asyncio.new_event_loop())
+    out = UInputStub()
+    setup_uinput(out)
+    transform.reset_transform()
+    reset_configuration()
+    keymap('probe unconditional', {C('a'): C('b')})
+    transform.boot_config()
+    guard_log = []
+    saved_error, saved_provider = guard.error, transform.window_context
+    guard.error = lambda *args, **kw: guard_log.append(' '.join(str(a) for a in args))
+    guard.reset_broken_conditionals()
+    transform.window_context = RaisingProvider()
+    try:
+        device = FakeDevice()
+        for code, value in ((ecodes.KEY_LEFTCTRL, 1), (ecodes.KEY_A, 1), (ecodes.KEY_A, 0),
+                            (ecodes.KEY_LEFTCTRL, 0), (ecodes.KEY_A, 1), (ecodes.KEY_A, 0)):
+            input_mod._dispatch_event(InputEvent(0, 0, ecodes.EV_KEY, code, value), device)
+    finally:
+        guard.error, transform.window_context = saved_error, saved_provider
+        broken = guard.get_broken_conditionals()
+        guard.reset_broken_conditionals()
+        reset_configuration()
+        transform.reset_transform()
+    assert out.keys() == [
+        (PRESS, Key.LEFT_CTRL), (PRESS, Key.A), (RELEASE, Key.A),
+        (RELEASE, Key.LEFT_CTRL), (PRESS, Key.A), (RELEASE, Key.A),
+    ], out.keys()
+    assert list(broken) == [('window context', 'UnicodeDecodeError at test_window_context_decoding.py:%d'
+                             % (RaisingProvider.get_window_context.__code__.co_firstlineno + 1))], broken
+    assert sum('passes through unmapped' in l for l in guard_log) == 1, guard_log
+
+
 def main():
     tests = [
         test_x11_invalid_utf8_title_is_replaced_not_raised,
@@ -508,6 +564,7 @@ def main():
         test_hyprland_ipc_stops_at_complete_json_on_open_socket,
         test_hyprland_ipc_invalid_utf8_and_bound,
         test_dispatch_failure_message_says_event_dropped,
+        test_raising_provider_passes_keys_through_unmapped,
     ]
     passed_cnt = 0
     for test in tests:
