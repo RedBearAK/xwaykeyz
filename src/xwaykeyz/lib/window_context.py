@@ -4,6 +4,7 @@ try:
     import dbus
 except ModuleNotFoundError:
     dbus = None
+import re
 import json
 import time
 import i3ipc
@@ -1021,13 +1022,94 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         return {"wm_class": wm_class, "wm_name": wm_name, "wndw_ctxt_error": False}
 
 
+# X11 text properties are decoded here rather than by python-xlib, which
+# decodes UTF8_STRING strictly (raising on invalid bytes) and returns raw
+# bytes for any other type, COMPOUND_TEXT included.
+
+# Compound text is ISO 2022: GL is ASCII, GR starts as the ISO 8859-1 right
+# half and escape sequences designate other sets into GR. These are the GR
+# designations X libraries emit, mapped to the Python codec that decodes
+# ASCII plus that right half. Anything not listed falls back to ISO 8859-1.
+_COMPOUND_TEXT_96_SETS = {
+    b'A': 'iso8859-1',      b'B': 'iso8859-2',      b'C': 'iso8859-3',
+    b'D': 'iso8859-4',      b'F': 'iso8859-7',      b'G': 'iso8859-6',
+    b'H': 'iso8859-8',      b'L': 'iso8859-5',      b'M': 'iso8859-9',
+    b'b': 'iso8859-15',
+}
+_COMPOUND_TEXT_94N_SETS = {
+    b'A': 'gb2312',         # GB 2312 in GR is EUC-CN
+    b'B': 'euc_jp',         # JIS X 0208 in GR
+    b'C': 'euc_kr',         # KS C 5601 in GR
+}
+# An escape sequence (ESC, intermediate bytes, final byte) or a CSI direction sequence
+_COMPOUND_TEXT_CONTROL = re.compile(rb'\x1b[\x20-\x2f]*[\x30-\x7e]|\x9b[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]')
+
+
+def _decode_compound_text(data: bytes):
+    """
+    Best-effort COMPOUND_TEXT decoder that never raises. Handles the ISO 8859
+    and EUC-style sets designated into GR, and UTF-8 extended segments
+    (ESC % G ... ESC % @). Other escape sequences are dropped, and bytes in
+    a set it does not know are read as ISO 8859-1.
+    """
+    if b'\x1b' not in data and b'\x9b' not in data:
+        return data.decode('iso8859-1')
+    pieces          = []
+    gr_encoding     = 'iso8859-1'
+    pos             = 0
+    while pos < len(data):
+        match = _COMPOUND_TEXT_CONTROL.search(data, pos)
+        end = match.start() if match else len(data)
+        pieces.append(data[pos:end].decode(gr_encoding, 'replace'))
+        if not match:
+            break
+        pos = match.end()
+        sequence = match.group()
+        if sequence == b'\x1b%G':
+            # UTF-8 segment runs to ESC % @ (or to the end); its bytes may include 0x9B
+            utf8_end = data.find(b'\x1b%@', pos)
+            if utf8_end < 0:
+                utf8_end = len(data)
+            pieces.append(data[pos:utf8_end].decode('utf-8', 'replace'))
+            pos = utf8_end + 3
+        elif sequence[:2] == b'\x1b-':
+            gr_encoding = _COMPOUND_TEXT_96_SETS.get(sequence[2:], 'iso8859-1')
+        elif sequence[:3] == b'\x1b$)':
+            gr_encoding = _COMPOUND_TEXT_94N_SETS.get(sequence[3:], 'iso8859-1')
+    return ''.join(pieces)
+
+
+def _parse_wm_class(text):
+    """
+    Return the (instance, class) pair from WM_CLASS text, or None if empty.
+    WM_CLASS should be two NUL-terminated strings; a single string without
+    a separator is used as both instance and class.
+    """
+    if not text:
+        return None
+    if text.endswith('\0'):
+        text = text[:-1]
+    parts = text.split('\0')
+    if len(parts) < 2:
+        return parts[0], parts[0]
+    return parts[0], parts[1]
+
+
 class Xorg_WindowContext(WindowContextProviderInterface):
     """Window context provider object for X11/Xorg environments"""
 
+    # Property length to ask for in the first request, in 32-bit units. A longer
+    # value takes a second request (python-xlib's default asks for only 40 bytes).
+    _TEXT_PROPERTY_SIZEHINT = 256
+    # Bound on the remembered (window, message) pairs for once-per-window logging
+    _MAX_LOGGED_WINDOW_NOTES = 256
+
     def __init__(self):
         self._display = None
+        self._logged_window_notes = set()
 
         # Import Xlib modules here
+        from Xlib import X, Xatom
         from Xlib.xobject.drawable import Window
         from Xlib.display import Display
         from Xlib.error import (
@@ -1035,8 +1117,11 @@ class Xorg_WindowContext(WindowContextProviderInterface):
                             DisplayConnectionError,
                             DisplayNameError,
                             BadValue,
-                            BadWindow
+                            BadWindow,
+                            XError
                             )
+        self.X                      = X
+        self.Xatom                  = Xatom
         self.Window                 = Window
         self.Display                = Display
         self.ConnectionClosedError  = ConnectionClosedError
@@ -1044,6 +1129,7 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         self.DisplayNameError       = DisplayNameError
         self.BadValue               = BadValue
         self.BadWindow              = BadWindow
+        self.XError                 = XError
 
     @classmethod
     def get_supported_environments(cls):
@@ -1063,34 +1149,36 @@ class Xorg_WindowContext(WindowContextProviderInterface):
             wm_name     = ""
 
             input_focus = self._display.get_input_focus().focus
-            window      = self.get_actual_window(input_focus)
+            # The walk up to the actual window has already read _NET_WM_NAME and
+            # WM_CLASS for it, so they are not read again here.
+            window, net_wm_name, pair = self._find_actual_window(input_focus)
             if window:
-                # We use _NET_WM_NAME string (UTF-8) here instead of WM_NAME to 
-                # bypass (COMPOUND_TEXT) encoding problems when non-ASCII
-                # characters are in the window name string.
-                # Xlib cannot deal with COMPOUND_TEXT encoding and ends up
-                # returning an empty "bytes object": b''
-                
-                # Older form: 
-                # wm_name = window.get_full_text_property(self._display.get_atom("_NET_WM_NAME"))
-                
+                wm_name = net_wm_name
+                # We use _NET_WM_NAME string (UTF-8) here in preference to WM_NAME,
+                # which is often COMPOUND_TEXT when non-ASCII characters are in
+                # the window name string. Both are decoded by _read_text_property().
+
                 # Mitigation for '_NET_WM_NAME' not being set at all(!), but WM_NAME is good:
                 # (this was observed in KDE 4.x application launcher/menu)
-                wm_name = window.get_full_text_property(self._display.get_atom("_NET_WM_NAME"))
                 if wm_name is None:
-                    error(f'Xlib _NET_WM_NAME query returned NoneType, falling back to WM_NAME')
-                    wm_name = window.get_wm_name()
-                    if isinstance(wm_name, bytes):
-                        error(f'Xlib WM_NAME query returned bytes object, falling back to error string')
+                    self._log_once_per_window(window,
+                        'Xlib _NET_WM_NAME query returned NoneType, falling back to WM_NAME')
+                    wm_name = self._read_text_property(window, self.Xatom.WM_NAME)
+                    if wm_name is None:
+                        self._log_once_per_window(window,
+                            'Xlib WM_NAME query returned no text, falling back to error string')
                         wm_name = "ERR: Xorg_WindowContext: Bad _NET_WM_NAME and WM_NAME"
-                pair    = window.get_wm_class()
                 if pair:
-                    wm_class = str(pair[1])
-            
+                    wm_class = pair[1]
+
             debug(f"CTX_X11: Using Xlib for window context", ctx='CX')
 
             return {"wm_class": wm_class, "wm_name": wm_name, "wndw_ctxt_error": False}
 
+        # the window went away (or similar) between the focus query and a property read
+        except self.XError as xerror:
+            error(xerror)
+            return {"wm_class": "", "wm_name": "", "wndw_ctxt_error": False}
         except self.ConnectionClosedError as xerror:
             error(xerror)
             self._display = None
@@ -1107,30 +1195,66 @@ class Xorg_WindowContext(WindowContextProviderInterface):
             return NO_CONTEXT_WAS_ERROR
 
     def get_actual_window(self, window):
-        if not isinstance(window, self.Window):
-            return None
+        return self._find_actual_window(window)[0]
 
-        # # use _NET_WM_NAME string instead of WM_NAME to bypass (COMPOUND_TEXT) encoding problems
-        # wmname = window.get_full_text_property(self._display.get_atom("_NET_WM_NAME"))
-        # wmclass = window.get_wm_class()
+    def _find_actual_window(self, window):
+        """
+        Return (window, _NET_WM_NAME text, WM_CLASS pair) for the window that
+        has the context, walking up from `window`, or (None, None, None).
+        """
+        if not isinstance(window, self.Window):
+            return None, None, None
 
         try:
             # use _NET_WM_NAME string instead of WM_NAME to bypass (COMPOUND_TEXT) encoding problems
-            wmname = window.get_full_text_property(self._display.get_atom("_NET_WM_NAME"))
-            wmclass = window.get_wm_class()
-        except self.BadWindow as xerror:
-            error(xerror)
-            return None  # or do some appropriate handling here
-        except self.BadValue as xerror:
-            error(xerror)
-            return None  # or do some appropriate handling here
+            wmname = self._read_text_property(window, self._display.get_atom("_NET_WM_NAME"))
+            wmclass = _parse_wm_class(self._read_text_property(window, self.Xatom.WM_CLASS))
 
-        # workaround for Java app
-        # https://github.com/JetBrains/jdk8u_jdk/blob/master/src/solaris/classes/sun/awt/X11/XFocusProxyWindow.java#L35
-        if (wmclass is None and wmname is None) or "FocusProxy" in (wmclass or ""):
-            parent_window = window.query_tree().parent
-            if parent_window:
-                return self.get_actual_window(parent_window)
+            # workaround for Java app
+            # https://github.com/JetBrains/jdk8u_jdk/blob/master/src/solaris/classes/sun/awt/X11/XFocusProxyWindow.java#L35
+            if (wmclass is None and wmname is None) or "FocusProxy" in (wmclass or ""):
+                parent_window = window.query_tree().parent
+                if parent_window:
+                    return self._find_actual_window(parent_window)
+                return None, None, None
+        except self.XError as xerror:
+            error(xerror)
+            return None, None, None  # or do some appropriate handling here
+
+        return window, wmname, wmclass
+
+    def _read_text_property(self, window, atom):
+        """
+        Read a text property of any type and decode it to str, never raising on
+        the content. Returns None when the property is not set or not 8-bit.
+        """
+        prop = window.get_full_property(atom, self.X.AnyPropertyType,
+                                        sizehint=self._TEXT_PROPERTY_SIZEHINT)
+        if prop is None or prop.format != 8:
             return None
+        data = prop.value
+        if isinstance(data, str):
+            return data
+        data = bytes(data)
+        prop_type = prop.property_type
+        if prop_type == self._display.get_atom('UTF8_STRING'):
+            return data.decode('utf-8', 'replace')
+        if prop_type == self.Xatom.STRING:
+            return data.decode('iso8859-1')
+        if prop_type == self._display.get_atom('COMPOUND_TEXT'):
+            return _decode_compound_text(data)
+        # Any other type (TEXT, an arbitrary atom): UTF-8 if it is valid UTF-8
+        try:
+            return data.decode('utf-8')
+        except UnicodeDecodeError:
+            return _decode_compound_text(data)
 
-        return window
+    def _log_once_per_window(self, window, message):
+        """Log a message the first time it applies to a window, not on every key press."""
+        note = (window.id, message)
+        if note in self._logged_window_notes:
+            return
+        if len(self._logged_window_notes) >= self._MAX_LOGGED_WINDOW_NOTES:
+            self._logged_window_notes.clear()
+        self._logged_window_notes.add(note)
+        error(f'{message} (window {window.id:#x})')
