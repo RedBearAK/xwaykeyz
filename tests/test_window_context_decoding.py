@@ -60,7 +60,20 @@ from xwaykeyz.lib.window_context import (
 
 
 LOG = []
-wc_mod.error = lambda *args, **kw: LOG.append(' '.join(str(a) for a in args))
+_saved_wc_error = None
+
+
+def setup_function(function=None):
+    """Collect window_context error lines in LOG for one test (pytest xunit hook)."""
+    global _saved_wc_error
+    _saved_wc_error = wc_mod.error
+    LOG.clear()
+    wc_mod.error = lambda *args, **kw: LOG.append(' '.join(str(a) for a in args))
+
+
+def teardown_function(function=None):
+    """Put the real window_context error logger back after each test."""
+    wc_mod.error = _saved_wc_error
 
 ATOMS = {
     '_NET_WM_NAME':         300,
@@ -103,9 +116,11 @@ class FakeWindow:
         self.parent = parent
         self.raises = raises
         self.reads = []
+        self.sizehints = []
 
     def get_full_property(self, atom, prop_type, sizehint=10):
         self.reads.append(atom)
+        self.sizehints.append((atom, sizehint))
         if self.raises is not None:
             raise self.raises
         prop = self.props.get(atom)
@@ -298,6 +313,10 @@ def test_x11_focus_proxy_walk_and_single_read():
     assert parent.reads.count(NET_WM_NAME) == 1, parent.reads
     assert parent.reads.count(WM_CLASS) == 1, parent.reads
     assert len(parent.reads) == 2, parent.reads
+    # Title and class are asked for with a 256-unit (1 KiB) first request, not
+    # python-xlib's default of 10 units (40 bytes), which costs a second round trip
+    assert parent.sizehints == [(NET_WM_NAME, 256), (WM_CLASS, 256)], parent.sizehints
+    assert proxy.sizehints == [(NET_WM_NAME, 256), (WM_CLASS, 256)], proxy.sizehints
 
     nameless = FakeWindow([], parent=parent)
     parent.reads.clear()
@@ -653,12 +672,15 @@ def main():
     ]
     passed_cnt = 0
     for test in tests:
+        setup_function(test)
         try:
             test()
             passed_cnt += 1
             print(f'  PASS: {test.__name__}')
         except AssertionError as exc:
             print(f'  FAIL: {test.__name__} -- {exc}')
+        finally:
+            teardown_function(test)
     print(f'\nScore: {passed_cnt}/{len(tests)} test groups passed')
     return 0 if passed_cnt == len(tests) else 1
 
