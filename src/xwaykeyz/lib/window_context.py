@@ -1438,6 +1438,16 @@ class Xorg_WindowContext(WindowContextProviderInterface):
     _TEXT_PROPERTY_SIZEHINT = 256
     # Bound on the remembered (window, message) pairs for once-per-window logging
     _MAX_LOGGED_WINDOW_NOTES = 256
+    # Most parent steps the walk from the focused window to the window with the
+    # context takes (see _find_actual_window). A focused child window without a
+    # class or title sits a few levels under its top-level window (toolkits
+    # that give every widget its own X window nest them); past this many steps
+    # the window is not identified, as when the walk reaches the root.
+    _MAX_WINDOW_WALK_STEPS = 16
+    # Of those, most steps up from a window whose class says FocusProxy, each
+    # of which decodes that window's class. Java's focus proxy is a direct
+    # child of the frame it serves, one step.
+    _MAX_FOCUS_PROXY_STEPS = 2
 
     def __init__(self):
         self._display = None
@@ -1536,28 +1546,57 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         """
         Return (window, _NET_WM_NAME text, WM_CLASS pair) for the window that
         has the context, walking up from `window`, or (None, None, None).
+
+        The walk goes to the parent while a window has neither a class nor a
+        title, or its class says FocusProxy: Java's AWT gives the focus to a
+        child window of that class, which is not the application window.
+        https://github.com/JetBrains/jdk8u_jdk/blob/master/src/solaris/classes/sun/awt/X11/XFocusProxyWindow.java#L35
+        The walk is bounded by _MAX_WINDOW_WALK_STEPS and _MAX_FOCUS_PROXY_STEPS
+        and stops at a window it has seen before; then, as at the root, no
+        window is identified, and that is logged once for the focused window.
+        Only the class is decoded on the way; the title only for the window returned.
         """
-        if not isinstance(window, self.Window):
-            return None, None, None
-
-        try:
-            # use _NET_WM_NAME string instead of WM_NAME to bypass (COMPOUND_TEXT) encoding problems
-            wmname = self._read_text_property(window, self._display.get_atom("_NET_WM_NAME"),
-                                                '_NET_WM_NAME')
-            wmclass = self._read_wm_class(window)
-
-            # workaround for Java app
-            # https://github.com/JetBrains/jdk8u_jdk/blob/master/src/solaris/classes/sun/awt/X11/XFocusProxyWindow.java#L35
-            if (wmclass is None and wmname is None) or "FocusProxy" in (wmclass or ""):
-                parent_window = window.query_tree().parent
-                if parent_window:
-                    return self._find_actual_window(parent_window)
+        focused = window
+        seen = set()
+        proxy_steps = 0
+        for steps in range(self._MAX_WINDOW_WALK_STEPS + 1):
+            if not isinstance(window, self.Window):
                 return None, None, None
-        except self.XError as xerror:
-            error(xerror)
-            return None, None, None  # or do some appropriate handling here
-
-        return window, wmname, wmclass
+            if window.id in seen:
+                self._log_once_per_window(focused,
+                    f'The walk up from the focused window came back to window '
+                    f'{window.id:#x}; no window context')
+                return None, None, None
+            seen.add(window.id)
+            try:
+                wmclass = self._read_wm_class(window)
+                focus_proxy = wmclass is not None and "FocusProxy" in wmclass
+                if not focus_proxy:
+                    # use _NET_WM_NAME string instead of WM_NAME to bypass (COMPOUND_TEXT) encoding problems
+                    title = self._read_property_bytes(window, self._display.get_atom("_NET_WM_NAME"))
+                    if wmclass is not None or title is not None:
+                        return window, self._decode_property(window, '_NET_WM_NAME', title), wmclass
+                if steps == self._MAX_WINDOW_WALK_STEPS:
+                    self._log_once_per_window(focused,
+                        f'No window with a class or title within {self._MAX_WINDOW_WALK_STEPS} '
+                        f'parent windows of the focused window; no window context')
+                    return None, None, None
+                if focus_proxy:
+                    if proxy_steps == self._MAX_FOCUS_PROXY_STEPS:
+                        self._log_once_per_window(focused,
+                            f'More than {self._MAX_FOCUS_PROXY_STEPS} nested FocusProxy windows '
+                            f'from the focused window up; no window context')
+                        return None, None, None
+                    proxy_steps += 1
+                parent_window = window.query_tree().parent
+            except self.XError as xerror:
+                # the window went away during the walk (or similar)
+                error(xerror)
+                return None, None, None
+            if not parent_window:
+                return None, None, None
+            window = parent_window
+        return None, None, None     # not reached: the loop returns at the last step
 
     def _read_property_bytes(self, window, atom):
         """
@@ -1593,18 +1632,21 @@ class Xorg_WindowContext(WindowContextProviderInterface):
                 key=('compound text cut', name))
         return text
 
-    def _read_text_property(self, window, atom, name):
-        """
-        Read a text property of any type and decode it to str, never raising on
-        the content. Returns None when the property is not set or not 8-bit.
-        """
-        prop = self._read_property_bytes(window, atom)
+    def _decode_property(self, window, name, prop):
+        """Decode what _read_property_bytes returned to str; None stays None."""
         if prop is None:
             return None
         data, prop_type = prop
         if isinstance(data, str):
             return data
         return self._decode_text(window, name, data, prop_type)
+
+    def _read_text_property(self, window, atom, name):
+        """
+        Read a text property of any type and decode it to str, never raising on
+        the content. Returns None when the property is not set or not 8-bit.
+        """
+        return self._decode_property(window, name, self._read_property_bytes(window, atom))
 
     def _read_wm_class(self, window):
         """
