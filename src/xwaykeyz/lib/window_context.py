@@ -987,9 +987,10 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         self.last_good_ext_uuid = None
 
         if self.dbus_err_cnt >= self.max_dbus_err_cnt:
+            # Start a new round; the next failure (count zero) shows the error.
+            # Showing it here as well printed the block twice in a row.
             self.dbus_err_cnt = 0
             self.max_dbus_err_cnt = randint(12, 17)
-            self.show_error_all_exts_failed()
         elif self.dbus_err_cnt == 0:
             self.dbus_err_cnt += 1
             self.show_error_all_exts_failed()
