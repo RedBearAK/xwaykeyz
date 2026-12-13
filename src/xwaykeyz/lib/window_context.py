@@ -11,6 +11,7 @@ import time
 import i3ipc
 import socket
 
+from codecs import register_error      # a fixed handler name; no codec lookups here
 from random import randint
 from i3ipc import Con
 
@@ -1177,9 +1178,9 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
 # decodes UTF8_STRING strictly (raising on invalid bytes) and returns raw
 # bytes for any other type, COMPOUND_TEXT included.
 
-# Compound text is ISO 2022: GL is ASCII, GR starts as the ISO 8859-1 right
-# half and escape sequences designate other sets into GR. These are the GR
-# designations X libraries emit, mapped to the Python codec that decodes
+# Compound text is ISO 2022: GL starts as ASCII, GR as the ISO 8859-1 right
+# half, and escape sequences designate other sets into GL or GR (GL sets
+# further below). These are the GR designations X libraries emit, mapped to the Python codec that decodes
 # ASCII plus that right half. Any other designation into GR (ESC $ - F, or a
 # final byte not listed here) sets GR back to ISO 8859-1.
 _COMPOUND_TEXT_96_SETS = {
@@ -1211,6 +1212,52 @@ _COMPOUND_TEXT_GR_SETS = {
     b'-':   _COMPOUND_TEXT_96_SETS,
     b'$)':  _COMPOUND_TEXT_94N_SETS,
 }
+# Sets designated into GL. libX11 (1.8) emits ESC ( B for ASCII, ESC ( J for
+# JIS X 0201 Roman (for U+203E, with ESC ( B before any ASCII after it) and
+# ESC $ ( A, B and C for GB 2312, JIS X 0208 and KS C 5601, as xterm and
+# xmessage titles show, in UTF-8 locales too. Neither it nor the Compound
+# Text standard uses the short forms ESC $ @, A, B, and libX11 does not read
+# them as designations either (it returns them unchanged, ESC included): they
+# stay unknown sequences, dropped. A 94x94 set in GL takes bytes 0x21 to 0x7E in
+# pairs, decoded as its GR form with the high bit set; JIS X 0201 Roman is
+# ASCII but for 0x5C (yen sign) and 0x7E (overline); JIS X 0201 katakana
+# (ESC ( I) has its halfwidth katakana at 0x21 to 0x5F. Any other 94-set
+# (ESC ( F) reads as ASCII, as libX11 reads it, and any other 94x94 set
+# (ESC $ ( F) gives one U+FFFD per byte pair: its characters are not known.
+_JISX0201_ROMAN = 'jisx0201-roman'
+_JISX0201_ROMAN_TABLE = str.maketrans({'\\': '\u00a5', '~': '\u203e'})
+_JISX0201_KATAKANA_GL_TABLE = {
+    code: chr(0xFF61 + code - 0x21) if code <= 0x5F else '\ufffd'
+    for code in range(0x21, 0x7F)
+}
+_COMPOUND_TEXT_GL_94_SETS = {
+    b'B':   None,               # ASCII, the initial set
+    b'J':   _JISX0201_ROMAN,
+    b'I':   _JISX0201_KATAKANA,
+}
+_COMPOUND_TEXT_GL_UNKNOWN_94N = 'unknown-94x94'
+# ESC ( F or ESC $ ( F, with at most one more intermediate (ESC ( SP F, a
+# DRCS set, is an unknown set like any other final byte)
+_COMPOUND_TEXT_GL_DESIGNATION = re.compile(rb'\x1b\$?\([\x20-\x2f]?[\x30-\x7e]')
+# Splits text into runs of GL graphic bytes and the bytes between them
+# (controls, space, DEL, GR bytes), the GL runs at odd indexes
+_COMPOUND_TEXT_GL_GRAPHIC_SPLIT = re.compile(rb'([\x21-\x7e]+)')
+# Any byte that is not GL graphic
+_COMPOUND_TEXT_NOT_GL_GRAPHIC = re.compile(rb'[^\x21-\x7e]')
+# GL bytes to their GR form
+_COMPOUND_TEXT_GL_TO_GR = bytes.maketrans(bytes(range(0x21, 0x7F)), bytes(range(0xA1, 0xFF)))
+# Error handler for 94x94 pairs moved to GR: one U+FFFD for each undefined
+# pair, the next pair starting two bytes on (the codecs' own 'replace' steps
+# one byte, which pairs the second byte with the next pair's first)
+_COMPOUND_TEXT_PAIR_ERRORS = 'xwaykeyz-compound-text-pair'
+
+
+def _compound_text_pair_replace(err):
+    return '\ufffd', err.start + 2 - err.start % 2
+
+
+register_error(_COMPOUND_TEXT_PAIR_ERRORS, _compound_text_pair_replace)
+
 # An escape sequence (ESC, intermediate bytes, final byte) or a CSI sequence
 # (CSI, parameter bytes, intermediate bytes, final byte). Compound text's own
 # sequences have at most two intermediates (ESC $ ( F, ESC % / F) and its CSI
@@ -1289,11 +1336,14 @@ _COMPOUND_TEXT_CONTROL = re.compile(
     _COMPOUND_TEXT_ESC_BODY + rb'[\x30-\x7e]|' + _COMPOUND_TEXT_CSI_BODY + rb'[\x40-\x7e]')
 # Longest compound text value decoded, in bytes; the rest is dropped. The cost
 # is linear but high, Python work per escape sequence and per extended
-# segment: crafted values at this size measured at most about 5 ms per value
-# (dense designations; a worst-case segment of any encoding in the map above
-# under 1 ms), where 256 kB took up to 0.8 s. A query decodes up to three
-# values, the title and the two WM_CLASS parts, so about 15 ms at the worst.
-# Real titles are far shorter.
+# segment: crafted values at this size measured about 4 ms of CPU time for
+# dense designations into GR (a worst-case segment of any encoding in the map
+# above under 1 ms), and at most about 8 ms for the worst shape, runs that
+# mix a 94x94 set in GL with GR bytes after every designation; 256 kB took up
+# to 0.8 s. A query decodes the title and the two WM_CLASS parts of the
+# window found, and the class of each window the walk up to it goes past
+# (Xorg_WindowContext._find_actual_window). Real titles are far shorter and
+# decode well under a millisecond.
 _COMPOUND_TEXT_MAX_BYTES = 4096
 # A control sequence cut off by that limit before its final byte, at the end of
 # the last run of GR text: a proper prefix of a sequence the pattern above
@@ -1338,17 +1388,88 @@ def _decode_compound_text_gr(data: bytes, gr_encoding):
     return data.decode(gr_encoding, 'replace')
 
 
+def _decode_compound_text_gl_pairs(run: bytes, gl_set):
+    """Decode a run of GL graphic bytes in a 94x94 set: pairs of bytes, a lone
+    last byte giving one U+FFFD."""
+    if gl_set == _COMPOUND_TEXT_GL_UNKNOWN_94N:
+        text = '\ufffd' * (len(run) // 2)
+    else:
+        text = run[:len(run) & ~1].translate(_COMPOUND_TEXT_GL_TO_GR).decode(gl_set, _COMPOUND_TEXT_PAIR_ERRORS)
+    return text + '\ufffd' if len(run) & 1 else text
+
+
+def _decode_compound_text_gl_pair_runs(runs, gl_set):
+    """_decode_compound_text_gl_pairs for many runs, with one decode: two NULs
+    between the runs keep each run's pairs aligned. No pair decodes to a NUL,
+    and the error handler resumes two bytes on, so the NULs always come
+    through (the codecs' own 'replace' can take them into a cut KS C 5601
+    make-up sequence)."""
+    if gl_set == _COMPOUND_TEXT_GL_UNKNOWN_94N:
+        texts = ['\ufffd' * (len(run) // 2) for run in runs]
+    else:
+        evens = b'\0\0'.join([run[:len(run) & ~1] for run in runs])
+        texts = evens.translate(_COMPOUND_TEXT_GL_TO_GR).decode(
+            gl_set, _COMPOUND_TEXT_PAIR_ERRORS).split('\0\0')
+    return [text + '\ufffd' if len(run) & 1 else text for text, run in zip(texts, runs)]
+
+
+# The codecs of the 94x94 sets, multi-byte in GR
+_COMPOUND_TEXT_94N_CODECS = frozenset(_COMPOUND_TEXT_94N_SETS.values())
+# Parts of a run (GL runs and the bytes between) up to which they are decoded
+# one by one; past it, with one decode for each kind
+_COMPOUND_TEXT_FEW_PARTS = 9
+
+
+def _decode_compound_text_run(data: bytes, gl_set, gr_encoding):
+    """Decode bytes between control sequences with the sets in GL and GR."""
+    if gl_set is None:
+        return _decode_compound_text_gr(data, gr_encoding)
+    if gl_set == _JISX0201_ROMAN:
+        # Only GL bytes change: the GR sets decode their bytes to ASCII only
+        # in euc_jp's three-byte JIS X 0212 form (0x8F 0xA2 0xB7 is a tilde,
+        # then read as an overline here); libX11 1.8 was not seen to write it
+        return _decode_compound_text_gr(data, gr_encoding).translate(_JISX0201_ROMAN_TABLE)
+    if gl_set == _JISX0201_KATAKANA:
+        return _decode_compound_text_gr(data, gr_encoding).translate(_JISX0201_KATAKANA_GL_TABLE)
+    # A 94x94 set: runs of GL graphic bytes go in pairs; space, controls and
+    # GR bytes between them end a pair (a lone byte gives one U+FFFD) and
+    # decode as they would otherwise
+    if not _COMPOUND_TEXT_NOT_GL_GRAPHIC.search(data):
+        return _decode_compound_text_gl_pairs(data, gl_set)
+    parts = _COMPOUND_TEXT_GL_GRAPHIC_SPLIT.split(data)
+    if len(parts) <= _COMPOUND_TEXT_FEW_PARTS:
+        return ''.join([_decode_compound_text_gl_pairs(part, gl_set) if index & 1
+                        else _decode_compound_text_gr(part, gr_encoding)
+                        for index, part in enumerate(parts) if part])
+    if gr_encoding in _COMPOUND_TEXT_94N_CODECS:
+        # a multi-byte GR set: a NUL after a lone or cut character would
+        # change how it decodes, so the parts between GL runs go one by one
+        between = [_decode_compound_text_gr(part, gr_encoding) for part in parts[0::2]]
+    else:
+        # A single-byte GR set decodes each byte on its own, and the text
+        # holds no NUL (the caller splits there): a NUL joins the parts
+        # between the GL runs for one GR decode
+        between = _decode_compound_text_gr(b'\0'.join(parts[0::2]), gr_encoding).split('\0')
+    texts = [''] * len(parts)
+    texts[0::2] = between
+    texts[1::2] = _decode_compound_text_gl_pair_runs(parts[1::2], gl_set)
+    return ''.join(texts)
+
+
 def _decode_compound_text(data: bytes):
     """
-    Best-effort COMPOUND_TEXT decoder that never raises. GR starts as ISO
-    8859-1; the ISO 8859, EUC-style and JIS X 0201 katakana sets listed above
-    are decoded when designated into GR, and any other designation into GR
-    sets it back to ISO 8859-1. UTF-8 segments (ESC % G ... ESC % @) are decoded as UTF-8.
-    Extended segments (ESC % / F M L name STX data) are cut to their declared
-    length (or the end of the data), their header is dropped, and their data
-    is decoded by the named encoding if it is known, else as ISO 8859-1.
-    Designations into GL (ESC ( F, ESC $ ( F, ESC $ F) and all other escape
-    and CSI sequences are dropped, so GL bytes always read as ASCII.
+    Best-effort COMPOUND_TEXT decoder that never raises. GL starts as ASCII
+    and GR as ISO 8859-1; the sets listed above are decoded when designated
+    into GL or GR, any other designation into GR sets it back to ISO 8859-1,
+    and the sets stay across UTF-8 and extended segments. A NUL starts both
+    afresh, as libX11 splits a value at each NUL first: in text, in a UTF-8
+    segment (which ends there) and in an extended segment's length or name
+    (which end there), but not in an extended segment's declared data, which
+    libX11 does not read and UTF-16 or UTF-32 fills with NUL bytes. UTF-8
+    segments (ESC % G ... ESC % @) are decoded as UTF-8. Extended segments (ESC % / F M L name STX data) are cut to their
+    declared length (or the end of the data), their header is dropped, and
+    their data is decoded by the named encoding if it is known, else as ISO
+    8859-1. All other escape and CSI sequences are dropped.
     Only the first _COMPOUND_TEXT_MAX_BYTES bytes are decoded (see
     _decode_compound_text_limited).
     """
@@ -1371,24 +1492,64 @@ def _decode_compound_text_limited(data: bytes, cut=False):
         data = data[:_COMPOUND_TEXT_MAX_BYTES]
     if b'\x1b' not in data and b'\x9b' not in data:
         return data.decode('iso8859-1'), cut
+    # libX11 splits a value at each NUL before decoding and decodes each part
+    # from the initial state. Here a NUL does the same, in text, in a UTF-8
+    # segment (which ends there) and in an extended segment's header, but not
+    # in an extended segment's declared data: libX11 does not read those
+    # segments at all, the length is authoritative, and UTF-16 or UTF-32 data
+    # holds NUL bytes.
+    #
+    # Each search is bounded by where the parser goes next, so the work stays
+    # linear: next_nul is the first NUL at or after pos (len(data) if none),
+    # found again only once pos has passed it, and the searches for a UTF-8
+    # segment's end or an extended segment's STX stop at it.
     pieces          = []
+    next_nul        = data.find(b'\0')
+    if next_nul < 0:
+        next_nul = len(data)
+    gl_set          = None
     gr_encoding     = 'iso8859-1'
     pos             = 0
     while pos < len(data):
+        if next_nul < pos:
+            next_nul = data.find(b'\0', pos)
+            if next_nul < 0:
+                next_nul = len(data)
         match = _COMPOUND_TEXT_CONTROL.search(data, pos)
         end = match.start() if match else len(data)
         if cut and not match:
             cut_control = _COMPOUND_TEXT_CUT_CONTROL.search(data, pos)
             if cut_control:
                 end = cut_control.start()
-        pieces.append(_decode_compound_text_gr(data[pos:end], gr_encoding))
+        if next_nul < end:
+            # Both sets start afresh at the NUL, and no designation follows
+            # within this run: the rest of it is ASCII and ISO 8859-1
+            pieces.append(_decode_compound_text_run(data[pos:next_nul], gl_set, gr_encoding))
+            pieces.append(data[next_nul:end].decode('iso8859-1'))
+            gl_set, gr_encoding = None, 'iso8859-1'
+        elif end == pos:
+            pass    # an empty run: nothing to decode
+        elif gl_set is None:
+            pieces.append(_decode_compound_text_gr(data[pos:end], gr_encoding))
+        else:
+            pieces.append(_decode_compound_text_run(data[pos:end], gl_set, gr_encoding))
         if not match:
             break
         pos = match.end()
         sequence = match.group()
         if sequence == b'\x1b%G':
-            # UTF-8 segment runs to ESC % @ (or to the end); its bytes may include 0x9B
-            utf8_end = data.find(b'\x1b%@', pos)
+            # UTF-8 segment runs to ESC % @ (or to the end); its bytes may include
+            # 0x9B. A NUL before ESC % @ ends it there, and both sets start afresh.
+            if next_nul < pos:
+                next_nul = data.find(b'\0', pos)
+                if next_nul < 0:
+                    next_nul = len(data)
+            utf8_end = data.find(b'\x1b%@', pos, next_nul)
+            if utf8_end < 0 and next_nul < len(data):
+                pieces.append(data[pos:next_nul].decode('utf-8', 'replace') + '\0')
+                gl_set, gr_encoding = None, 'iso8859-1'
+                pos = next_nul + 1
+                continue
             if utf8_end < 0:
                 utf8_end = len(data)
                 if cut:
@@ -1403,12 +1564,33 @@ def _decode_compound_text_limited(data: bytes, cut=False):
         elif sequence[:3] == b'\x1b%/':
             # Extended segment: two length bytes (7 bits each, high bit set), then
             # that many bytes of name, STX and data. A length past the end is cut.
-            if pos + 2 > len(data):
+            # A NUL in the length bytes or the name ends the segment there.
+            if next_nul < pos:
+                next_nul = data.find(b'\0', pos)
+                if next_nul < 0:
+                    next_nul = len(data)
+            header_nul = next_nul < min(pos + 2, len(data))
+            if not header_nul and pos + 2 > len(data):
                 break
-            length = ((data[pos] & 0x7f) << 7) | (data[pos + 1] & 0x7f)
-            segment_end = min(pos + 2 + length, len(data))
+            if not header_nul:
+                length = ((data[pos] & 0x7f) << 7) | (data[pos + 1] & 0x7f)
+                segment_end = min(pos + 2 + length, len(data))
+                # the name ends at STX; a NUL before it, within the segment, ends the segment
+                header_nul = (next_nul < segment_end
+                              and data.find(b'\x02', pos + 2, next_nul) < 0)
+            if header_nul:
+                pieces.append('\0')
+                gl_set, gr_encoding = None, 'iso8859-1'
+                pos = next_nul + 1
+                continue
             pieces.append(_decode_compound_text_segment(data[pos + 2:segment_end]))
             pos = segment_end
+        elif sequence[1:2] in (b'(', b'$') and _COMPOUND_TEXT_GL_DESIGNATION.fullmatch(sequence):
+            if sequence[1:2] == b'$':
+                gl_set = (_COMPOUND_TEXT_94N_SETS.get(sequence[-1:], _COMPOUND_TEXT_GL_UNKNOWN_94N)
+                          if len(sequence) == 4 else _COMPOUND_TEXT_GL_UNKNOWN_94N)
+            else:
+                gl_set = _COMPOUND_TEXT_GL_94_SETS.get(sequence[-1:]) if len(sequence) == 3 else None
         elif _COMPOUND_TEXT_GR_DESIGNATION.fullmatch(sequence):
             sets = _COMPOUND_TEXT_GR_SETS.get(sequence[1:-1], {})
             gr_encoding = sets.get(sequence[-1:], 'iso8859-1')
