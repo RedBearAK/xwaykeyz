@@ -1180,13 +1180,24 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
 # Compound text is ISO 2022: GL is ASCII, GR starts as the ISO 8859-1 right
 # half and escape sequences designate other sets into GR. These are the GR
 # designations X libraries emit, mapped to the Python codec that decodes
-# ASCII plus that right half. Any other designation into GR (ESC ) F, ESC $ - F,
-# or a final byte not listed here) sets GR back to ISO 8859-1.
+# ASCII plus that right half. Any other designation into GR (ESC $ - F, or a
+# final byte not listed here) sets GR back to ISO 8859-1.
 _COMPOUND_TEXT_96_SETS = {
     b'A': 'iso8859-1',      b'B': 'iso8859-2',      b'C': 'iso8859-3',
     b'D': 'iso8859-4',      b'F': 'iso8859-7',      b'G': 'iso8859-6',
     b'H': 'iso8859-8',      b'L': 'iso8859-5',      b'M': 'iso8859-9',
     b'b': 'iso8859-15',
+}
+# JIS X 0201 katakana (ESC ) I) has no Python codec of its own: in GR, bytes
+# 0xA1 to 0xDF are the halfwidth katakana U+FF61 to U+FF9F, and the other bytes
+# above 0x7F are not in the set. Decoded through this table.
+_JISX0201_KATAKANA = 'jisx0201-katakana'
+_JISX0201_KATAKANA_TABLE = {
+    byte: chr(0xFF61 + byte - 0xA1) if 0xA1 <= byte <= 0xDF else '\ufffd'
+    for byte in range(0x80, 0x100)
+}
+_COMPOUND_TEXT_94_SETS = {
+    b'I': _JISX0201_KATAKANA,
 }
 _COMPOUND_TEXT_94N_SETS = {
     b'A': 'gb2312',         # GB 2312 in GR is EUC-CN
@@ -1194,8 +1205,9 @@ _COMPOUND_TEXT_94N_SETS = {
     b'C': 'euc_kr',         # KS C 5601 in GR
 }
 # The intermediate bytes of a designation into GR mapped to its table above;
-# ESC ) F (94 characters) and ESC $ - F (96^N) have no table
+# ESC $ - F (96^N) has no table
 _COMPOUND_TEXT_GR_SETS = {
+    b')':   _COMPOUND_TEXT_94_SETS,
     b'-':   _COMPOUND_TEXT_96_SETS,
     b'$)':  _COMPOUND_TEXT_94N_SETS,
 }
@@ -1227,12 +1239,19 @@ def _decode_compound_text_segment(header_and_data: bytes):
     return segment_data.decode('iso8859-1')
 
 
+def _decode_compound_text_gr(data: bytes, gr_encoding):
+    """Decode bytes between control sequences with the set designated into GR."""
+    if gr_encoding == _JISX0201_KATAKANA:
+        return data.decode('iso8859-1').translate(_JISX0201_KATAKANA_TABLE)
+    return data.decode(gr_encoding, 'replace')
+
+
 def _decode_compound_text(data: bytes):
     """
     Best-effort COMPOUND_TEXT decoder that never raises. GR starts as ISO
-    8859-1; the ISO 8859 and EUC-style sets listed above are decoded when
-    designated into GR, and any other designation into GR sets it back to
-    ISO 8859-1. UTF-8 segments (ESC % G ... ESC % @) are decoded as UTF-8.
+    8859-1; the ISO 8859, EUC-style and JIS X 0201 katakana sets listed above
+    are decoded when designated into GR, and any other designation into GR
+    sets it back to ISO 8859-1. UTF-8 segments (ESC % G ... ESC % @) are decoded as UTF-8.
     Extended segments (ESC % / F M L name STX data) are cut to their declared
     length (or the end of the data), their header is dropped, and their data
     is decoded by the named encoding if Python knows it, else as ISO 8859-1.
@@ -1247,7 +1266,7 @@ def _decode_compound_text(data: bytes):
     while pos < len(data):
         match = _COMPOUND_TEXT_CONTROL.search(data, pos)
         end = match.start() if match else len(data)
-        pieces.append(data[pos:end].decode(gr_encoding, 'replace'))
+        pieces.append(_decode_compound_text_gr(data[pos:end], gr_encoding))
         if not match:
             break
         pos = match.end()

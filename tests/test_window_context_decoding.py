@@ -346,8 +346,8 @@ def test_x11_focus_proxy_walk_and_single_read():
 def test_compound_text_unknown_gr_designations_reset_to_latin1():
     """Any designation into GR not in the tables sets GR back to ISO 8859-1."""
     cases = [
-        # ESC ) F, a 94-character set (here JIS X 0201 katakana) after JIS X 0208
-        (b'\x1b$)B\xc6\xfc\x1b)I\xb1\xb2',                   '日±²'),
+        # ESC ) F, a 94-character set with a final byte not in the table, after JIS X 0208
+        (b'\x1b$)B\xc6\xfc\x1b)Z\xb1\xb2',                   '日±²'),
         # ESC - F with a final byte not in the table, after ISO 8859-2
         (b'\x1b-B\xb1\x1b-Z\xb1',                             'ą±'),
         # ESC $ ) F with a final byte not in the table, after JIS X 0208
@@ -357,7 +357,26 @@ def test_compound_text_unknown_gr_designations_reset_to_latin1():
         # More intermediates after the designator are still a GR designation
         (b'\x1b-L\xbf\x1b) A\xbf',                            'П¿'),
         # A known designation after an unknown one still applies
-        (b'\x1b)I\xb1\x1b-L\xbf',                             '±П'),
+        (b'\x1b)Z\xb1\x1b-L\xbf',                             '±П'),
+    ]
+    for data, expected in cases:
+        assert _decode_compound_text(data) == expected, (data, _decode_compound_text(data))
+
+
+def test_compound_text_jisx0201_katakana():
+    """ESC ) I: GR bytes 0xA1 to 0xDF are halfwidth katakana, other high bytes are not in the set."""
+    cases = [
+        # The boundary bytes: 0xA0 and 0xE0 are outside the set, 0xA1 and 0xDF its ends
+        (b'\x1b)I\xa0\xa1\xdf\xe0',                          '\ufffd\uff61\uff9f\ufffd'),
+        # GL stays ASCII; C1 bytes and 0xFF are not in the set
+        (b'\x1b)Iab\xb1\x80\xff\xb2c',                        'abｱ\ufffd\ufffdｲc'),
+        # Sets switch mid-title: Latin-1, katakana, Cyrillic, katakana again
+        # after a UTF-8 segment (which does not change GR), then JIS X 0208
+        (b'Caf\xe9 \x1b)I\xc3\xdd\xce\xdf \x1b-L\xbf\xe0 \x1b)I\xb6'
+            + b'\x1b%G' + '日'.encode() + b'\x1b%@\xb7 \x1b$)B\xc6\xfc',
+            'Café ﾃﾝﾎﾟ Пр ｶ日ｷ 日'),
+        # A katakana byte cut off by the end of the title is still one character
+        (b'\x1b)I\xb1',                                        'ｱ'),
     ]
     for data, expected in cases:
         assert _decode_compound_text(data) == expected, (data, _decode_compound_text(data))
@@ -1204,6 +1223,7 @@ def main():
         test_x11_read_errors_do_not_escape,
         test_x11_focus_proxy_walk_and_single_read,
         test_compound_text_unknown_gr_designations_reset_to_latin1,
+        test_compound_text_jisx0201_katakana,
         test_compound_text_gl_designations_are_dropped,
         test_compound_text_extended_segments,
         test_compound_text_decoder,
