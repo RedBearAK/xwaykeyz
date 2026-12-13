@@ -64,14 +64,30 @@ def sleep_ms(msec):
     return time.sleep(msec / 1000)
 
 
+# The relative axes the virtual device declares: motion, both wheels and
+# REL_MISC. The high-resolution wheel codes are not among them, so the
+# kernel drops those events at the virtual device.
+_REL_CODES = frozenset([0, 1, 6, 8, 9])
+
+
 def real_uinput():
     return UInput(
         name=f"{VIRT_DEVICE_PREFIX} Keyboard",
         events={
             ecodes.EV_KEY: _KEYBOARD_KEYS,
-            ecodes.EV_REL: set([0, 1, 6, 8, 9]),
+            ecodes.EV_REL: _REL_CODES,
         },
     )
+
+
+def output_carries(event_type, code):
+    """Whether the virtual device declares this event code: one it does not
+    reaches nobody."""
+    if event_type == ecodes.EV_REL:
+        return code in _REL_CODES
+    if event_type == ecodes.EV_KEY:
+        return code in _KEYBOARD_KEYS
+    return True
 
 
 # TODO: improve injection?

@@ -11,9 +11,10 @@ import random
 import warnings
 
 import pytest
-from evdev.ecodes import EV_KEY, EV_REL, REL_WHEEL
+from evdev.ecodes import EV_KEY
 from evdev.events import InputEvent
 from lib.api import _kb
+from lib.wheel_frames import scroll
 from lib.uinput_stub import UInputStub
 
 from xwaykeyz import output, pointer_monitor, transform
@@ -86,7 +87,7 @@ async def play(events):
                 await asyncio.sleep(key)
                 continue
             if kind == 'W':
-                on_event(InputEvent(0, 0, EV_REL, REL_WHEEL, 1), _kb)
+                scroll(1)
             elif kind == 'P':
                 if pointer_monitor._window_active:
                     pointer_monitor._resume_fn()

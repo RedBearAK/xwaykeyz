@@ -34,7 +34,7 @@ from .models.modifier import Modifier
 from .models.multitap import MultiTap, MULTITAP_MAX_TAPS
 from .models.modmap import Modmap, MultiModmap
 from .models.timeout_rule import TimeoutRule
-from .output import Output
+from .output import Output, output_carries
 
 _MODMAPS: 'list[Modmap]' = None
 _MULTI_MODMAPS: 'list[MultiModmap]' = None
@@ -58,10 +58,19 @@ def boot_config():
 _active_keymaps = None
 _output = Output()
 _key_states: Dict[Key, Keystate] = {}
+# The active bind: {holding input identity: output keys it holds}
 _sticky = {}
-# The physical keys (inkeys) that hold the bind in `_sticky`: another key
-# with the same identity, pressed during the bind, is an ordinary modifier
-_sticky_holders = set()
+# The output modifier keys the active bind holds
+_bind_out = []
+# Input modifiers still held when a bind ended, kept off the output until a
+# key that needs them is pressed (released first, they send nothing)
+_after_bind: list = []
+# Holding identities of the active bind that no held output modifier stands
+# for (more holders than output modifiers): they go down on the output as
+# themselves before a key, button or wheel event other than the bind's own,
+# and stay down until a mapped combo (the bind's own press is one) lifts
+# them, their physical key is released or the bind ends
+_bind_leftover: list = []
 
 
 
@@ -327,7 +336,6 @@ def reset_transform():
     global _output
     global _key_states
     global _sticky
-    global _sticky_holders
     global _repeat_cache
     global _modifiers_changed_since_cache
     global _awaiting_first_repeat_key
@@ -353,7 +361,9 @@ def reset_transform():
     _output                             = Output()
     _key_states                         = {}
     _sticky                             = {}
-    _sticky_holders                     = set()
+    _bind_out.clear()
+    _after_bind.clear()
+    _bind_leftover.clear()
     _repeat_cache                       = None
     _modifiers_changed_since_cache      = False
     _awaiting_first_repeat_key          = None
@@ -414,14 +424,130 @@ def is_sticky(key):
 
 def is_bind_holder(keystate: Keystate):
     """
-    Whether this physical key holds the bind. A second physical key with
-    the holder's identity (a key modmapped to it, or a multipurpose key
-    that resolved to it) pressed during the bind does not.
+    Whether this physical key holds the bind. Holding is by identity: every
+    physical key with a holding identity holds it (a key modmapped to it,
+    or a multipurpose key that resolved to it, beside the key itself).
     """
-    if not is_sticky(keystate.key):
-        return False
-    # No physical key was found when the bind engaged: the identity decides
-    return not _sticky_holders or keystate.inkey in _sticky_holders
+    return is_sticky(keystate.key)
+
+
+def _restore_after_bind(keep_spent=False):
+    """A key, a button or a wheel scroll that needs the modifiers still held
+    from an ended bind: they go back onto the output, as themselves. Pointer
+    motion does not need them. With keep_spent (the key escape_next_key
+    escapes), those its trigger combo consumed stay held off for a later
+    key."""
+    if not _after_bind:
+        return
+    debug("restoring modifiers held after a bind:", [ks.key for ks in _after_bind])
+    kept = []
+    for ks in _after_bind:
+        if keep_spent and ks.spent:
+            kept.append(ks)
+            continue
+        if ks.key_is_pressed and not ks.exerted_on_output:
+            ks.exerted_on_output = True
+            ks.spent = False
+            # once for two physical keys with one identity
+            if not _output.is_mod_pressed(ks.key):
+                _output.send_key_action(ks.key, Action.PRESS)
+    _after_bind[:] = kept
+
+
+# The order in which holders without an output modifier of their own kind get
+# one of the remaining output modifiers: written order is not used. Kinds not
+# listed (Fn, Hyper, a modifier from add_modifier) come after these, in the
+# order of their names, then of their key names: never press order.
+_STAND_IN_ORDER = ("CONTROL", "META", "ALT", "SHIFT")
+
+
+def _modifier_kind(key):
+    """The modifier a key belongs to, without its side: CONTROL for either
+    Ctrl key, a custom modifier's own name (HYPER, FN), the key's name for a
+    key that is no modifier."""
+    name = Modifier.get_modifier_name(key) or key.name
+    if name[:2] in ("L_", "R_"):
+        return name[2:]
+    return name
+
+
+def _stand_in_rank(key):
+    kind = _modifier_kind(key)
+    known = kind in _STAND_IN_ORDER
+    return (_STAND_IN_ORDER.index(kind) if known else len(_STAND_IN_ORDER),
+            "" if known else kind, key.name)
+
+
+def _leftover_holders(holders, out_keys):
+    """
+    The holders no held output modifier stands for. Each non-Shift output
+    modifier stands for one holder: first the holder that is the same key,
+    then a holder of its own kind (Ctrl for a Ctrl key, Alt for Alt, Super
+    for Super), then the remaining ones for the remaining holders in
+    _stand_in_rank order. A holder that is itself a held output key is
+    never left over: the leftover's press and lift must not touch the
+    bind's own held keys.
+    """
+    free = [k for k in out_keys if _modifier_kind(k) != "SHIFT"] or list(out_keys)
+    left = sorted(holders, key=_stand_in_rank)
+    for out_key in list(free):
+        same = next((h for h in left if h == out_key), None)
+        if same is None:
+            same = next((h for h in left if _modifier_kind(h) == _modifier_kind(out_key)), None)
+        if same is not None:
+            left.remove(same)
+            free.remove(out_key)
+    return left[len(free):]
+
+
+def _press_leftover_holders(keep_spent=False):
+    """
+    The leftover holders physically held go down on the output, as
+    themselves, before a key, button or wheel event other than the bind's
+    own. They stay down (as the physically held modifiers they are) until a
+    mapped combo lifts them, their key's release or the bind's end. With
+    keep_spent (the key escape_next_key escapes) one its trigger combo
+    consumed stays off.
+    """
+    for k in _bind_leftover:
+        pressed = False
+        for ks in _key_states.values():
+            if ks.key == k and ks.key_is_pressed and not (keep_spent and ks.spent):
+                ks.exerted_on_output = True
+                ks.spent = False
+                pressed = True
+        if pressed and not _output.is_mod_pressed(k):
+            _output.send_key_action(k, Action.PRESS)
+
+
+def _lift_leftover_holders():
+    """A mapped combo (the bind's own press is one) sets its own modifiers:
+    leftover holders down on the output go up first, not back after it."""
+    for k in _bind_leftover:
+        if _output.is_mod_pressed(k):
+            _output.send_key_action(k, Action.RELEASE)
+        for ks in _key_states.values():
+            if ks.key == k:
+                ks.exerted_on_output = False
+
+
+def _before_foreign_event(keep_spent=False):
+    """
+    The one hook for a key, a button or a wheel event that is not a bind's
+    own, called before it goes out: modifiers held off the output since a
+    bind ended come back, and the active bind's leftover holders go down.
+    keep_spent: the key escape_next_key escapes, which goes out without the
+    modifiers its trigger combo consumed.
+    """
+    _restore_after_bind(keep_spent=keep_spent)
+    _press_leftover_holders(keep_spent=keep_spent)
+
+
+def _is_touch(key):
+    """A touchpad's touch and tool-count events: not clicks, and they carry
+    no modifiers (a grabbed touchpad's taps reach nobody as clicks: the
+    virtual device has no absolute axes for libinput to read them from)."""
+    return key == Key.BTN_TOUCH or key.name.startswith("BTN_TOOL_")
 
 
 def update_pressed_states(keystate: Keystate):
@@ -487,6 +613,10 @@ def resume_keys():
         # and are only lifted when they are lifted from the input
         ks.suspended = False
         if is_bind_holder(ks):
+            continue
+        # held off the output by a bind: only a key, a button or a wheel
+        # scroll that needs it brings it back (_restore_after_bind)
+        if any(ks is held for held in _after_bind):
             continue
 
         if not ks.exerted_on_output:
@@ -725,6 +855,12 @@ def dump_diagnostics():
     print(_key_states)
     print("_sticky:")
     print(_sticky)
+    print("_bind_out:")
+    print(_bind_out)
+    print("_after_bind:")
+    print(_after_bind)
+    print("_bind_leftover:")
+    print(_bind_leftover)
     print("_pending_multi:")
     print(_pending_multi)
     _output.diag()
@@ -869,6 +1005,15 @@ def on_event(event: InputEvent, device):
                 and event.code in pointer_monitor.TRIGGER_REL_CODES):
             debug("resume because of wheel scroll on grabbed device")
             _on_pointer_use()
+        # A wheel scroll needs the modifiers still held from an ended bind,
+        # as a button press does; pointer motion does not
+        # (a code the virtual device does not carry, the high-resolution
+        # wheel codes, reaches nobody: it needs nothing)
+        if (event.type == ecodes.EV_REL
+                and event.code in pointer_monitor.TRIGGER_REL_CODES
+                and output_carries(event.type, event.code)
+                and (_after_bind or _bind_leftover)):
+            _before_foreign_event()
         _output.send_event(event)
         return
 
@@ -1020,18 +1165,24 @@ def on_mod_key(keystate: Keystate, ctx):
 
     # Changing Action.is_released() to use a property decorator, for consistentcy.
     elif action.is_released:
-        if is_bind_holder(keystate) and len(_sticky_holders) > 1:
-            # Two physical keys of the holder's identity were held when the
-            # bind engaged: it lasts until the last of them is released
-            _sticky_holders.discard(keystate.inkey)
+        if is_bind_holder(keystate) and any(
+                ks is not keystate and ks.key == key and ks.key_is_pressed
+                for ks in _key_states.values()):
+            # another physical key with this identity still holds the bind,
+            # and keeps a leftover holder's press on the output for itself
             debug(f"BIND {key} still held by another key")
-            hold_output = not keystate.exerted_on_output
+            if keystate.exerted_on_output and _output.is_mod_pressed(key):
+                for ks in _key_states.values():
+                    if ks is not keystate and ks.key == key and ks.key_is_pressed:
+                        ks.exerted_on_output = True
+            hold_output = True
         elif is_bind_holder(keystate):
-            outkey = _sticky[key]
-            debug(f"lift of BIND {key} => {outkey}")
-            _output.send_key_action(outkey, Action.RELEASE)
-            del _sticky[key]
-            _sticky_holders.clear()
+            _end_bind(keystate)
+            hold_output = not keystate.exerted_on_output
+        elif any(ks is keystate for ks in _after_bind):
+            # held back since a bind ended and not needed: nothing to send
+            _after_bind[:] = [ks for ks in _after_bind if ks is not keystate]
+            debug("silent lift of a modifier held after a bind", key)
             hold_output = not keystate.exerted_on_output
         elif keystate.spent:
             # if we are being released (after spent) before we can be resumed
@@ -1041,6 +1192,11 @@ def on_mod_key(keystate: Keystate, ctx):
         else:
             debug("resume because of mod release")
             resume_keys()
+        # A key the bind holds on the output, released as itself by another
+        # input key: the bind still holds it, and lifts it when it ends
+        if not is_sticky(key) and key in _bind_out:
+            hold_output = True
+            keystate.exerted_on_output = False
 
     update_pressed_states(keystate)
 
@@ -1061,6 +1217,11 @@ def on_mod_key(keystate: Keystate, ctx):
     # on the output beside its bound key, where nothing lifts it again.
     # Another physical key with its identity is an ordinary modifier.
     if is_bind_holder(keystate) and not action.is_released:
+        hold_output = True
+    # The same for a modifier kept off the output by a bind until a key
+    # needs it: its repeats would put it back with nothing to lift it
+    if (action.is_repeat and not keystate.exerted_on_output
+            and any(ks is keystate for ks in _after_bind)):
         hold_output = True
 
     if not hold_output:
@@ -1090,6 +1251,8 @@ def on_key(keystate: Keystate, ctx):
         if action.just_pressed and is_suspended():
             debug("resume because of button press")
             resume_keys()
+        if action.just_pressed and not _is_touch(key):
+            _before_foreign_event()
         _output.send_key_action_fast(key, action)
         return
 
@@ -1206,6 +1369,8 @@ def transform_key(key, action: Action, ctx: KeyContext):
     # typed straight thru from input to output
     if ctx.wndw_ctxt_error:
         resume_keys()
+        if not action.is_released:
+            _before_foreign_event()
         _output.send_key_action_fast(key, action)
         return
 
@@ -1217,6 +1382,7 @@ def transform_key(key, action: Action, ctx: KeyContext):
 
     if _active_keymaps is escape_next_key:
         debug(f"Escape key: {combo} => {key}")
+        _before_foreign_event(keep_spent=True)
         # The escaped key goes out without the modifiers the escape combo
         # consumed (spent), but with any pressed since, held suspended
         for ks in _key_states.values():
@@ -1243,6 +1409,7 @@ def transform_key(key, action: Action, ctx: KeyContext):
         # This is a non-modifier key press - apply escape and consume flag
         debug(f"Escape combo: {combo} => {combo}")
         resume_keys()  # Ensure current modifiers are on output
+        _before_foreign_event()
         _output.send_key_action_fast(key, action)
         _active_keymaps = None  # Consume the flag now
         return
@@ -1268,6 +1435,7 @@ def transform_key(key, action: Action, ctx: KeyContext):
             if not _output.is_mod_pressed(ks.key):
                 ks.spent = True
         debug("spent modifiers", [_.key for _ in held if _.spent])
+        _lift_leftover_holders()
         reset_mode = handle_commands(keymap[combo], key, action, ctx, combo)
         if reset_mode:
             _active_keymaps = None
@@ -1277,6 +1445,8 @@ def transform_key(key, action: Action, ctx: KeyContext):
     if is_top_level:
         # need to output any keys we've suspended
         resume_keys()
+        if not action.is_released:
+            _before_foreign_event()
         # If it's top-level, pass through keys
         # _output.send_key_action(key, action)
         # Use the "fast" version of send_key_action for "normal" typing:
@@ -1288,56 +1458,191 @@ def transform_key(key, action: Action, ctx: KeyContext):
 # ─── AUTO BIND AND STICKY KEYS SUPPORT ──────────────────────────────────────────
 
 
-# binds the first input modifier to the first output modifier
+def _is_shift(modifier: Modifier):
+    return any(key in (Key.LEFT_SHIFT, Key.RIGHT_SHIFT) for key in modifier.get_keys())
+
+
 def simple_sticky(combo: Combo, output_combo: Combo):
+    """
+    A bind holds what a native user of the output gesture would hold, for as
+    long as the input chord is held: a switcher opened by Cmd+Tab => Alt+Tab
+    stays open between presses of Tab.
+
+    - What holds it: every input modifier of the combo that is not a Shift
+      (a Shift-only input: its Shift keys), by identity: any physical key
+      with a holding identity holds it. A holder on the output as itself
+      that the output combo does not name leaves the output, and so does a
+      physical Shift the output combo does not carry.
+    - What it holds: every output modifier that is not a Shift. The input's
+      Shift is a direction key only when the input has another modifier to
+      hold the bind; a Shift-only input's Shift is the holder. The output's
+      Shift is held when the output has nothing but Shift and the input's
+      Shift is not a direction key (the input has no Shift, or only Shift);
+      otherwise Shift is the direction, per press or following the physical
+      Shift.
+    - When it ends: at the first release of a holding identity (no physical
+      key with it still down); pressing it again does not revive the bind,
+      the next mapped press starts a new one. The held keys go up in the
+      reverse of the order they went down, except one a pressed physical
+      key has as its identity: that key owns it from then on (on the
+      output if the output still holds it, otherwise as a modifier held
+      after the bind, below).
+    - Input modifiers still down and off the output then stay off it until a
+      key that needs them is pressed (an unmapped key, a button, a wheel
+      scroll, not pointer motion); released first, they send nothing.
+
+    Returns ({holding identity: held output keys}, [held output keys]).
+    """
     inmods = combo.modifiers
     outmods = output_combo.modifiers
     if len(inmods) == 0 or len(outmods) == 0:
-        return {}
-    inkey = inmods[0].get_key()
-    outkey = outmods[0].get_key()
-
-    # _key_states is keyed on the physical inkey (pre-modmap), but `inkey` here is
-    # an output-side modifier identity (post-modmap) — e.g. a multipurpose key that
-    # resolved to RIGHT_CTRL, whose keystate is still filed under its physical key.
-    # Match on keystate.key, not the dict key, same as teardown_held_combo() does.
-    # Every physical key with that identity held now is a holder: a key
-    # modmapped to Right Ctrl held beside the real Right Ctrl. One pressed
-    # later is not: it is the user's own modifier press.
-    global _sticky_holders
-    holders = [ks for ks in _key_states.values()
-                if ks.key == inkey and ks.key_is_pressed]
-    _sticky_holders = {ks.inkey for ks in holders}
-
-    if any(ks.exerted_on_output for ks in holders):
-        key_in_output = any([inkey in mod.keys for mod in outmods])
-        if not key_in_output:
-            # we are replacing the input key with the bound outkey, so if
-            # the input key is exerted on the output we should lift it
-            _output.send_key_action(inkey, Action.RELEASE)
-            # its release later will still need to result in us lifting
-            # the sticky out key from output, but that is currently handled
-            # by `_sticky` in `on_mod_key`
-            for ks in holders:
-                ks.exerted_on_output = False
-
-    stuck = {inkey: outkey}
+        return {}, []
+    holders = [mod for mod in inmods if not _is_shift(mod)] or list(inmods)
+    # the input's Shift is a direction key only when another modifier holds
+    shift_is_direction = any(_is_shift(mod) for mod in inmods) and any(
+        not _is_shift(mod) for mod in inmods)
+    held = [mod for mod in outmods if not _is_shift(mod)]
+    if not held and not shift_is_direction:
+        held = list(outmods)
+    if not held:
+        debug("BIND: nothing to hold (the output has only Shift, the input's Shift drives it)")
+        return {}, []
+    out_keys = []
+    for mod in held:
+        if mod.get_key() not in out_keys:
+            out_keys.append(mod.get_key())
+    holder_keys = [mod.get_key() for mod in holders]
+    stuck = {key: tuple(out_keys) for key in holder_keys}
     debug("BIND:", stuck)
-    return stuck
+    return stuck, out_keys
 
 
 def auto_sticky(combo, input_combo):
-    global _sticky
-
+    """
+    Engage a bind, all or nothing: an error while it engages leaves no bind
+    record set and the output as it was before, and the combo then goes out
+    as a plain combo.
+    """
     # can not engage a second sticky over top of a first
     if len(_sticky) > 0:
         debug("refusing to engage second sticky bind over existing sticky bind")
         return
+    try:
+        sticky, out_keys = simple_sticky(input_combo, combo)
+        if not sticky:
+            return
+        leftover = _leftover_holders(list(sticky), out_keys)
+    except Exception as exc:
+        logger.error(f"BIND: not engaged, error working out the bind: {exc!a}")
+        return
+    output_before = {k: _output.is_mod_pressed(k)
+                     for k in set(out_keys) | set(sticky) | {Key.LEFT_SHIFT, Key.RIGHT_SHIFT}}
+    states_before = [(ks, ks.exerted_on_output, ks.suspended) for ks in _key_states.values()]
+    after_before = list(_after_bind)
+    try:
+        _engage_bind(combo, sticky, out_keys, leftover)
+    except Exception as exc:
+        logger.error(f"BIND: not engaged, error while engaging: {exc!a}")
+        _undo_engage(output_before, states_before, after_before)
 
-    _sticky = simple_sticky(input_combo, combo)
-    for k in _sticky.values():
+
+def _undo_engage(output_before, states_before, after_before):
+    """Clear every bind record and put the output and the key states back
+    as they were before the bind began to engage."""
+    global _sticky
+    _sticky = {}
+    _bind_out.clear()
+    _bind_leftover.clear()
+    _after_bind[:] = after_before
+    for ks, exerted, suspended in states_before:
+        ks.exerted_on_output = exerted
+        ks.suspended = suspended
+    for k, was_pressed in output_before.items():
+        if _output.is_mod_pressed(k) != was_pressed:
+            try:
+                _output.send_key_action(k, Action.PRESS if was_pressed else Action.RELEASE)
+            except Exception as exc:
+                logger.error(f"BIND: could not restore '{k}' on the output: {exc!a}")
+
+
+def _engage_bind(combo, sticky, out_keys, leftover):
+    global _sticky
+    _sticky = sticky
+    _bind_out[:] = out_keys
+    _bind_leftover[:] = leftover
+    if _bind_leftover:
+        debug("BIND: holders no output modifier stands for:", _bind_leftover)
+    named = [k for mod in combo.modifiers for k in mod.get_keys()]
+    carries_shift = any(_is_shift(mod) for mod in combo.modifiers)
+    for ks in _key_states.values():
+        if not ks.key_is_pressed:
+            continue
+        if ks.key in _sticky:
+            # a holding key does not come back by itself after a bind
+            _after_bind[:] = [other for other in _after_bind if other is not ks]
+            if ks.exerted_on_output and ks.key not in named:
+                # it stands in for the held keys from now on: lift it (once,
+                # when two physical keys with its identity are down)
+                if _output.is_mod_pressed(ks.key):
+                    _output.send_key_action(ks.key, Action.RELEASE)
+                ks.exerted_on_output = False
+        elif ks.key in (Key.LEFT_SHIFT, Key.RIGHT_SHIFT) and not carries_shift:
+            # A physical Shift the output gesture does not carry leaves the
+            # output too, as a native user of the gesture would not hold
+            # it. It is not a holder: it comes back when a key that needs
+            # it is pressed, and its release off the output sends nothing.
+            if ks.exerted_on_output and _output.is_mod_pressed(ks.key):
+                _output.send_key_action(ks.key, Action.RELEASE)
+            ks.exerted_on_output = False
+            ks.suspended = False
+            if not any(ks is other for other in _after_bind):
+                _after_bind.append(ks)
+    # _bind_out keeps the order the held keys went down: those already on
+    # the output first, then those pressed here
+    _bind_out.sort(key=lambda k: not _output.is_mod_pressed(k))
+    for k in _bind_out:
         if not _output.is_mod_pressed(k):
             _output.send_key_action(k, Action.PRESS)
+
+
+def _end_bind(releasing: Keystate):
+    """
+    The input chord is broken: the bind ends. Each held output key goes up,
+    unless a pressed physical key has that identity: then that key owns it
+    (its release goes out, not the silent lift of a spent key). Whether the
+    owner is on the output is read from the output: a combo run during the
+    bind may have lifted the key. Input modifiers still down and not on the
+    output stay off it until a key that needs them is pressed.
+    """
+    global _sticky
+    out_keys = list(_bind_out)
+    _sticky = {}
+    _bind_out.clear()
+    # leftover holders down on the output stay there, as the modifiers
+    # physically held that they are
+    _bind_leftover.clear()
+    others = [ks for ks in _key_states.values()
+                if ks is not releasing and ks.key_is_pressed]
+    # the held keys go up in the reverse of the order they went down
+    for k in reversed(out_keys):
+        owner = next((ks for ks in others if ks.key == k), None)
+        if owner is not None:
+            owner.exerted_on_output = _output.is_mod_pressed(k)
+            # spent by the bind's combos, its release would stay silent and
+            # leave the key it owns down on the output
+            owner.spent = False
+            debug(f"BIND end: {k} still held as itself")
+            continue
+        if releasing.key == k:
+            releasing.exerted_on_output = False
+        if _output.is_mod_pressed(k):
+            debug(f"lift of BIND {releasing.key} => {k}")
+            _output.send_key_action(k, Action.RELEASE)
+    for ks in others:
+        if (Modifier.is_key_modifier(ks.key) and not ks.exerted_on_output
+                and not any(ks is held for held in _after_bind)):
+            ks.suspended = False
+            _after_bind.append(ks)
 
 
 # ─── COMMAND PROCESSING ───────────────────────────────────────────────────────

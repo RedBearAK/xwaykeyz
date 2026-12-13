@@ -17,9 +17,8 @@ import asyncio
 import warnings
 
 import pytest
-from evdev.ecodes import EV_REL, REL_WHEEL
-from evdev.events import InputEvent
-from lib.api import _kb, press, release, repeat
+from lib.api import press, release, repeat
+from lib.wheel_frames import scroll
 from lib.uinput_stub import UInputStub
 
 from xwaykeyz import transform
@@ -28,7 +27,7 @@ from xwaykeyz.config_api import (
     C, MultiTap, bind, escape_next_key, keymap, modmap, multipurpose_modmap, reset_configuration, timeouts)
 from xwaykeyz.models.key import Key
 from xwaykeyz.output import setup_uinput
-from xwaykeyz.transform import boot_config, on_event, reset_transform
+from xwaykeyz.transform import boot_config, reset_transform
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -497,7 +496,7 @@ async def test_wheel_decides_hold_with_no_suspend_window():
     configure()
     await play("+CAPSLOCK")
     assert not transform.is_suspended()
-    on_event(InputEvent(0, 0, EV_REL, REL_WHEEL, 1), _kb)
+    scroll(1)
     assert sent() == "+LEFT_CTRL"
     await play("-CAPSLOCK")
     assert sent() == "+LEFT_CTRL -LEFT_CTRL"
@@ -627,7 +626,7 @@ async def test_timer_cancelled_on_every_exit(ending, setting):
         transform._on_pointer_use()
         await play("-BACKSLASH")
     elif ending == "wheel":
-        on_event(InputEvent(0, 0, EV_REL, REL_WHEEL, -1), _kb)
+        scroll(-1)
         await play("-BACKSLASH")
     elif ending == "shutdown":
         transform.shutdown()
@@ -679,7 +678,7 @@ async def test_pointer_use_decides_hold_and_sends_held_back_release(setting):
 async def test_wheel_on_grabbed_device_decides_hold(setting):
     configure(timeout_values=SETTINGS[setting])
     await play("+RIGHT_SHIFT +CAPSLOCK -RIGHT_SHIFT")
-    on_event(InputEvent(0, 0, EV_REL, REL_WHEEL, 1), _kb)
+    scroll(1)
     assert sent() == "+RIGHT_SHIFT +LEFT_CTRL -RIGHT_SHIFT"
     await play("-CAPSLOCK")
     assert sent() == "+RIGHT_SHIFT +LEFT_CTRL -RIGHT_SHIFT -LEFT_CTRL"

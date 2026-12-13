@@ -1,15 +1,16 @@
 """
-A bind (a keymap command with `bind`) keeps one output modifier held for as
-long as one input modifier stays held, so a task switcher stays open between
-presses of Tab. The rule under test: a modifier bound away from the output
-produces no output events of its own until the bind ends. Its repeats do not
+A bind (a keymap command with `bind`) keeps the output gesture's modifiers
+held for as long as the input chord is held, so a task switcher stays open
+between presses of Tab (the rule is in simple_sticky()'s docstring). The
+rule under test here: a modifier bound away from the output produces no
+output events of its own until the bind ends. Its repeats do not
 go out; they used to put it on the output beside its bound key, where its
 silent release left it held.
 
-The bind belongs to the physical keys held when it engaged. Another key with
-the same identity (a key modmapped to it, or a multipurpose key held as it)
-pressed during the bind is an ordinary modifier press: it reaches the output,
-and its release does not end the bind.
+Holding is by identity: another key with a holding identity (a key
+modmapped to it, or a multipurpose key held as it) holds the bind too, so its
+press is held back like the holder's, and the bind lasts until the last key
+with that identity is released.
 
 Each row runs under three timeout settings, and every test checks that
 nothing is left held on the output.
@@ -134,10 +135,9 @@ async def test_bound_modifier(steps, expected, kept_down, setting):
 
 # Two physical keys with the identity of the key that holds a bind (Right
 # Ctrl): Caps Lock modmapped to Right Ctrl, or Enter held as Right Ctrl, beside
-# the real Right Ctrl. The keys held when the bind engages hold it, and it
-# ends when the last of them is released; a key with that identity pressed
-# during the bind is the user's own modifier press and goes to the output
-# like any other. HOLDER and OTHER stand for the two keys, either way round.
+# the real Right Ctrl. Holding is by identity: either key holds the bind, its
+# press and repeats stay off the output, and the bind ends when the last of
+# them is released. HOLDER and OTHER stand for the two keys, either way round.
 SECOND_KEY_PAIRS = {
     "capslock":     ({Key.CAPSLOCK: Key.RIGHT_CTRL}, None,
                         {"CAPSLOCK": "+CAPSLOCK", "RIGHT_CTRL": "+RIGHT_CTRL"}),
@@ -150,20 +150,21 @@ SECOND_KEY_PAIRS = {
 SECOND_KEY_ROWS = [
     ("holder_released_first",
         "+HOLDER +TAB -TAB +A -A +OTHER +S -S rOTHER rOTHER +BTN_LEFT -BTN_LEFT -HOLDER +K -K -OTHER +A -A",
-        "Alt+TAB Alt+A Alt-RC+S Alt-RC+BTN_MOUSE RC+K A"),
+        "Alt+TAB Alt+A Alt+S Alt+BTN_MOUSE Alt+K A"),
     ("other_released_first",
         "+HOLDER +TAB -TAB +A -A +OTHER rOTHER +S -S -OTHER +K -K +TAB -TAB w0.4 +A -A -HOLDER +S -S",
-        "Alt+TAB Alt+A Alt-RC+S Alt+K Alt+TAB Alt+A S"),
+        "Alt+TAB Alt+A Alt+S Alt+K Alt+TAB Alt+A S"),
     ("other_pressed_again",
         "+HOLDER +TAB -TAB +OTHER +A -A -OTHER +S -S +OTHER rOTHER +BTN_LEFT -BTN_LEFT -HOLDER +K -K -OTHER",
-        "Alt+TAB Alt-RC+A Alt+S Alt-RC+BTN_MOUSE RC+K"),
-    # pressed again with the other key down, both hold the next bind
+        "Alt+TAB Alt+A Alt+S Alt+BTN_MOUSE Alt+K"),
+    # the other key still holds the bind: the holder's second press is held
+    # back, and the next Tab is the same bind
     ("holder_pressed_again_after_bind",
         "+HOLDER +TAB -TAB +OTHER -HOLDER +A -A +HOLDER rHOLDER +S -S +TAB -TAB +K -K -HOLDER +A -A -OTHER +S -S",
-        "Alt+TAB RC+A RC+S Alt+TAB Alt+K Alt+A S"),
+        "Alt+TAB Alt+A Alt+S Alt+TAB Alt+K Alt+A S"),
     ("holder_repeats_with_other_down",
         "+HOLDER +TAB -TAB rHOLDER +OTHER rHOLDER +A -A rOTHER rHOLDER -OTHER +S -S -HOLDER +K -K",
-        "Alt+TAB Alt-RC+A Alt+S K"),
+        "Alt+TAB Alt+A Alt+S K"),
     ("both_down_other_released_first",
         "+OTHER +HOLDER +TAB -TAB +A -A -OTHER +S -S rHOLDER +TAB -TAB -HOLDER +K -K",
         "Alt+TAB Alt+A Alt+S Alt+TAB K"),
@@ -172,9 +173,10 @@ SECOND_KEY_ROWS = [
         "Alt+TAB Alt+A Alt+S Alt+BTN_MOUSE K"),
     ("shift_turns_with_other_down",
         "+HOLDER +TAB -TAB +OTHER +LEFT_SHIFT +TAB -TAB -LEFT_SHIFT +A -A -HOLDER +S -S -OTHER",
-        "Alt+TAB Alt-Shift+TAB Alt-RC+A RC+S"),
+        "Alt+TAB Alt-Shift+TAB Alt+A Alt+S"),
 ]
-SHORT_NAMES = {"LEFT_ALT": "Alt", "RIGHT_CTRL": "RC", "LEFT_CTRL": "LC", "LEFT_SHIFT": "Shift"}
+SHORT_NAMES = {"LEFT_ALT": "Alt", "RIGHT_CTRL": "RC", "LEFT_CTRL": "LC", "LEFT_SHIFT": "Shift",
+               "LEFT_META": "Super"}
 
 
 def modifiers_at_each_press():
@@ -226,21 +228,22 @@ async def test_second_key_with_holder_identity(pair, holder, other, steps, expec
     assert problems == []
     assert transform._sticky == {}
     assert transform._key_states == {}
-    assert transform._sticky_holders == set()
+    assert transform._after_bind == []
 
 
-# The review's two sequences: the second key's press reaches the output and
-# stays there when the holder ends the bind.
+# The review's two sequences: the second key with the holder's identity keeps
+# the bind after the first is released, and nothing is left held or released
+# twice.
 @pytest.mark.looptime
 @each_setting
 @pytest.mark.parametrize("key_modmap, multi, steps, expected", [
     ({Key.CAPSLOCK: Key.RIGHT_CTRL}, None,
-        "+CAPSLOCK +TAB -TAB +RIGHT_CTRL -CAPSLOCK +A -A -RIGHT_CTRL", "Alt+TAB RC+A"),
+        "+CAPSLOCK +TAB -TAB +RIGHT_CTRL -CAPSLOCK +A -A -RIGHT_CTRL", "Alt+TAB Alt+A"),
     (None, {Key.ENTER: [Key.ENTER, Key.RIGHT_CTRL]},
         "+RIGHT_CTRL +TAB -TAB +ENTER w1.2 -RIGHT_CTRL +BTN_LEFT -BTN_LEFT -ENTER",
-        "Alt+TAB RC+BTN_MOUSE"),
+        "Alt+TAB Alt+BTN_MOUSE"),
 ], ids=["capslock_as_right_ctrl_then_right_ctrl", "right_ctrl_then_enter_held_for_click"])
-async def test_second_key_reaches_the_output(key_modmap, multi, steps, expected, setting):
+async def test_second_key_keeps_the_bind(key_modmap, multi, steps, expected, setting):
     if key_modmap:
         modmap("default", key_modmap)
     configure(setting, multi=multi)
@@ -248,6 +251,32 @@ async def test_second_key_reaches_the_output(key_modmap, multi, steps, expected,
     presses, problems = modifiers_at_each_press()
     assert presses == expected
     assert problems == []
+
+
+# Two keys with the identity of a modifier that is not a holder (Caps Lock
+# modmapped to Super beside Super), both still down when the bind ends: they
+# stay off the output until a key needs them, which puts Super back once.
+# Their releases are handled as main handles two keys of one identity outside
+# a bind.
+@pytest.mark.looptime
+@each_setting
+@pytest.mark.parametrize("steps, expected", [
+    ("+LEFT_META +CAPSLOCK +RIGHT_CTRL +GRAVE -GRAVE -RIGHT_CTRL +A -A -LEFT_META -CAPSLOCK +K -K",
+        "Alt+GRAVE Super+A K"),
+    ("+CAPSLOCK +RIGHT_CTRL +LEFT_META +GRAVE -GRAVE -RIGHT_CTRL +A -A -CAPSLOCK +S -S -LEFT_META +K -K",
+        "Alt+GRAVE Super+A S K"),
+], ids=["super_then_capslock", "capslock_then_super"])
+async def test_two_keys_after_bind_come_back_once(steps, expected, setting):
+    modmap("default", {Key.CAPSLOCK: Key.LEFT_META})
+    configure(setting)
+    await play(steps + " w1.2")
+    presses, _ = modifiers_at_each_press()
+    assert presses == expected
+    # between the bind's last key and the key that needs Super
+    restored = sent().split("+GRAVE -GRAVE")[-1].split("+A")[0]
+    assert restored.count("+LEFT_META") == 1
+    assert transform._after_bind == []
+    assert transform._key_states == {}
 
 
 # Random sequences of modifiers (with repeats), switcher keys and waits, with
@@ -308,6 +337,8 @@ async def test_random_bind_sequences_leave_nothing_behind(setting, monkeypatch):
             problems.append(f"held {held}")
         if transform._sticky:
             problems.append(f"bind {transform._sticky}")
+        if transform._bind_out or transform._after_bind:
+            problems.append(f"bind keys {transform._bind_out}, waiting {len(transform._after_bind)}")
         if transform._key_states:
             problems.append(f"key states {sorted(k.name for k in transform._key_states)}")
         if transform._pending_multi is not None or transform.is_suspended():
