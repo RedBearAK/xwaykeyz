@@ -1340,10 +1340,14 @@ _COMPOUND_TEXT_CONTROL = re.compile(
 # dense designations into GR (a worst-case segment of any encoding in the map
 # above under 1 ms), and at most about 8 ms for the worst shape, runs that
 # mix a 94x94 set in GL with GR bytes after every designation; 256 kB took up
-# to 0.8 s. A query decodes the title and the two WM_CLASS parts of the
-# window found, and the class of each window the walk up to it goes past
-# (Xorg_WindowContext._find_actual_window). Real titles are far shorter and
-# decode well under a millisecond.
+# to 0.8 s. A query decodes at most nine values, each up to this size: the
+# title and the two WM_CLASS parts of the window found, both WM_CLASS parts
+# of each of up to _MAX_FOCUS_PROXY_STEPS FocusProxy windows (a part that
+# decodes to 'FocusProxy' can hold escapes around the name), and the class
+# of each of up to _MAX_EMPTY_CLASS_WINDOWS windows whose class decodes to
+# nothing (the walk in Xorg_WindowContext._find_actual_window). Crafted with
+# all nine at full size, such a query measured about 55 ms of CPU time. Real
+# titles are far shorter and decode well under a millisecond.
 _COMPOUND_TEXT_MAX_BYTES = 4096
 # A control sequence cut off by that limit before its final byte, at the end of
 # the last run of GR text: a proper prefix of a sequence the pattern above
@@ -1636,6 +1640,13 @@ class Xorg_WindowContext(WindowContextProviderInterface):
     # of which decodes that window's class. Java's focus proxy is a direct
     # child of the frame it serves, one step.
     _MAX_FOCUS_PROXY_STEPS = 2
+    # Of those, most windows the walk goes past whose WM_CLASS is set and not
+    # empty but decodes to nothing (only control sequences; no toolkit sets
+    # one). Each costs a decode of up to _COMPOUND_TEXT_MAX_BYTES, so without
+    # this bound a chain of them costs up to _MAX_WINDOW_WALK_STEPS decodes.
+    # A window without the property, or with an empty one, costs nothing and
+    # does not count.
+    _MAX_EMPTY_CLASS_WINDOWS = 2
 
     def __init__(self):
         self._display = None
@@ -1739,14 +1750,15 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         title, or its class says FocusProxy: Java's AWT gives the focus to a
         child window of that class, which is not the application window.
         https://github.com/JetBrains/jdk8u_jdk/blob/master/src/solaris/classes/sun/awt/X11/XFocusProxyWindow.java#L35
-        The walk is bounded by _MAX_WINDOW_WALK_STEPS and _MAX_FOCUS_PROXY_STEPS
-        and stops at a window it has seen before; then, as at the root, no
+        The walk is bounded by _MAX_WINDOW_WALK_STEPS, _MAX_FOCUS_PROXY_STEPS
+        and _MAX_EMPTY_CLASS_WINDOWS and stops at a window it has seen before; then, as at the root, no
         window is identified, and that is logged once for the focused window.
         Only the class is decoded on the way; the title only for the window returned.
         """
         focused = window
         seen = set()
         proxy_steps = 0
+        empty_class_windows = 0
         for steps in range(self._MAX_WINDOW_WALK_STEPS + 1):
             if not isinstance(window, self.Window):
                 return None, None, None
@@ -1757,7 +1769,7 @@ class Xorg_WindowContext(WindowContextProviderInterface):
                 return None, None, None
             seen.add(window.id)
             try:
-                wmclass = self._read_wm_class(window)
+                wmclass, class_decodes_to_nothing = self._read_wm_class_noting_empty(window)
                 focus_proxy = wmclass is not None and "FocusProxy" in wmclass
                 if not focus_proxy:
                     # use _NET_WM_NAME string instead of WM_NAME to bypass (COMPOUND_TEXT) encoding problems
@@ -1765,6 +1777,13 @@ class Xorg_WindowContext(WindowContextProviderInterface):
                                                       '_NET_WM_NAME')
                     if wmclass is not None or title is not None:
                         return window, self._decode_property(window, '_NET_WM_NAME', title), wmclass
+                if class_decodes_to_nothing:
+                    empty_class_windows += 1
+                    if empty_class_windows > self._MAX_EMPTY_CLASS_WINDOWS:
+                        self._log_once_per_window(focused,
+                            f'More than {self._MAX_EMPTY_CLASS_WINDOWS} windows whose class decodes to '
+                            f'nothing from the focused window up; no window context')
+                        return None, None, None
                 if steps == self._MAX_WINDOW_WALK_STEPS:
                     self._log_once_per_window(focused,
                         f'No window with a class or title within {self._MAX_WINDOW_WALK_STEPS} '
@@ -1860,8 +1879,16 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         return self._decode_property(window, name, self._read_property_bytes(window, atom, name))
 
     def _read_wm_class(self, window):
+        """See _read_wm_class_noting_empty, which returns this and more."""
+        return self._read_wm_class_noting_empty(window)[0]
+
+    def _read_wm_class_noting_empty(self, window):
         """
-        Return WM_CLASS as an (instance, class) pair, or None if it is not set
+        Return (pair, decodes_to_nothing): pair is WM_CLASS as described
+        below, and decodes_to_nothing is True when the property is set and not
+        empty but gives None (the walk counts such windows).
+
+        The pair: WM_CLASS as an (instance, class) pair, or None if it is not set
         or holds no text. The two parts are split at their NUL bytes before
         decoding (see below), so each is decoded and limited on its own and a
         long instance part can never be taken for the class. A single string
@@ -1887,12 +1914,12 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         """
         prop = self._read_property_bytes(window, self.Xatom.WM_CLASS, 'WM_CLASS')
         if prop is None:
-            return None
+            return None, False
         data, prop_type, cut = prop
         if isinstance(data, str):
-            return _parse_wm_class(data)
+            return _parse_wm_class(data), False
         if not data:
-            return None
+            return None, False
         # Split the raw bytes, never the decoded text. ICCCM types WM_CLASS as
         # STRING, and python-xlib reads it only as STRING and splits the raw
         # value on NUL; the same rule is used here for the other types, which
@@ -1902,25 +1929,25 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         if first_nul < 0 and cut:
             # The instance part runs past the bytes read (it is cut, and
             # logged): the class after it is not known
-            return self._decode_text(window, 'WM_CLASS instance', data, prop_type, cut), ''
+            return (self._decode_text(window, 'WM_CLASS instance', data, prop_type, cut), ''), False
         if first_nul < 0:
             only = self._decode_text(window, 'WM_CLASS', data, prop_type)
             if not only:
-                return None
-            return only, only
+                return None, True
+            return (only, only), False
         if first_nul == len(data) - 1 and not cut:
             only = self._decode_text(window, 'WM_CLASS', data[:first_nul], prop_type)
-            return only, only
+            return (only, only), False
         second_nul = data.find(b'\0', first_nul + 1)
         instance = self._decode_text(window, 'WM_CLASS instance', data[:first_nul], prop_type)
         if second_nul < 0 and cut:
             # The class part runs past the bytes read: it is not known. Keymap
             # conditions are regular expressions on the class, so a prefix
             # could match a condition the real class does not.
-            return instance, ''
+            return (instance, ''), False
         class_end = second_nul if second_nul >= 0 else len(data)
         wm_class = self._decode_text(window, 'WM_CLASS class', data[first_nul + 1:class_end], prop_type)
-        return instance, wm_class
+        return (instance, wm_class), False
 
     def _log_once_per_window(self, window, message, key=None):
         """Log a message the first time it applies to a window, not on every key
