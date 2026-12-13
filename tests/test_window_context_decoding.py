@@ -12,8 +12,14 @@ make a key press disappear or make matching raise.
   works, and a fallback message is logged once per window, not per query.
 - KeyContext coerces every provider's result: bytes become text, None and
   other types become the existing error strings, so matchers only see str.
-- The Hyprland IPC socket path reads the whole reply (a long non-ASCII title
-  used to be cut at 1024 bytes inside a character) and decodes it leniently.
+- The Hyprland provider asks the command socket itself, a new socket per
+  query, in '$XDG_RUNTIME_DIR/hypr' (or '/run/user/<uid>/hypr') first and
+  '/tmp/hypr' second. It reads the whole reply to the end of the stream (a
+  long non-ASCII title used to be cut at 1024 bytes inside a character),
+  parses it once and decodes it leniently; a reply that is not a JSON object,
+  is nested too deeply or is over 256 KiB is an error, '{}' is no window, a
+  socket that refuses or has a full queue takes the back-off, and problems
+  are logged when they change, with outside values through ascii().
 - The dispatch guard's first-failure message says the event was dropped,
   not that dispatch is disabled until a restart.
 - A provider that raises makes keys pass through unmapped (the existing
@@ -23,13 +29,19 @@ Fake Xlib objects stand in for the X server: no display needed, but
 python-xlib must be importable. Runnable standalone (accumulates a score in
 main) and collectable by pytest (plain asserts).
 """
-__version__ = '20261129'
+__version__ = '20261213'
 
 import os
 import sys
 import json
 import random
+import shutil
+import socket
 import asyncio
+import tempfile
+import threading
+import time
+import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -495,11 +507,17 @@ class FakeSocket:
         self.closes = closes
         self.sent = []
         self.recv_sizes = []
+        self.closed = False
+
+    def settimeout(self, seconds):
+        assert 0 < seconds <= Wl_Hyprland_WindowContext._IPC_TIMEOUT_SECONDS + 1e-9, seconds
 
     def sendall(self, data):
+        assert not self.closed, 'sendall() on a closed socket'
         self.sent.append(data)
 
     def recv(self, size):
+        assert not self.closed, 'recv() on a closed socket'
         self.recv_sizes.append(size)
         if not self.pieces:
             assert self.closes, 'recv() called after a complete reply on an open socket'
@@ -511,20 +529,54 @@ class FakeSocket:
         return piece
 
     def close(self):
-        pass
+        self.closed = True
 
 
-def hyprland_provider(sock):
-    provider = Wl_Hyprland_WindowContext.__new__(Wl_Hyprland_WindowContext)
-    provider.first_run = False
-    provider.sock = sock
-    provider.wm_class = None
-    provider.wm_name = None
+HYPR_SIGNATURE = 'probe0sig_1765600000_4242'
+HYPR_FAKE_PATH = '/run/probe/hypr/probe0sig_1765600000_4242/.socket.sock'
+
+
+class hyprland_env:
+    """Set HYPRLAND_INSTANCE_SIGNATURE and XDG_RUNTIME_DIR for a block and put
+    the previous values back afterwards; None means unset."""
+    def __init__(self, signature=HYPR_SIGNATURE, runtime_dir='/run/probe'):
+        self.values = {'HYPRLAND_INSTANCE_SIGNATURE': signature, 'XDG_RUNTIME_DIR': runtime_dir}
+
+    def __enter__(self):
+        self.saved = {name: os.environ.get(name) for name in self.values}
+        for name, value in self.values.items():
+            self._put(name, value)
+
+    def __exit__(self, *exc):
+        for name, value in self.saved.items():
+            self._put(name, value)
+
+    @staticmethod
+    def _put(name, value):
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+
+def hyprland_provider(*socks):
+    """A provider whose queries get the given sockets in order, one per query."""
+    provider = Wl_Hyprland_WindowContext()
+    queue = list(socks)
+    provider.opened = []
+    def open_socket(signature):
+        assert signature == os.environ['HYPRLAND_INSTANCE_SIGNATURE'], signature
+        sock = queue.pop(0)
+        if isinstance(sock, Exception):
+            raise sock
+        provider.opened.append(sock)
+        return sock, HYPR_FAKE_PATH
+    provider._open_socket = open_socket
     return provider
 
 
-def hyprland_reply(title):
-    return json.dumps({'class': 'probeclass', 'title': title}, ensure_ascii=False).encode('utf-8')
+def hyprland_reply(title, wm_class='probeclass'):
+    return json.dumps({'class': wm_class, 'title': title}, ensure_ascii=False).encode('utf-8')
 
 
 def test_hyprland_ipc_reads_whole_reply_across_a_cut_character():
@@ -540,29 +592,523 @@ def test_hyprland_ipc_reads_whole_reply_across_a_cut_character():
         cut_inside = True
     assert cut_inside, 'test reply does not cut a character at 1024 bytes'
     sock = FakeSocket([reply[:1024], reply[1024:]])
-    ctx = hyprland_provider(sock).get_active_wdw_ctx_hypr_ipc()
+    with hyprland_env():
+        ctx = hyprland_provider(sock).get_window_context()
     assert ctx == {'wm_class': 'probeclass', 'wm_name': title, 'wndw_ctxt_error': False}, ctx
+    # The request carries its flags before the slash, as hyprctl sends it
+    assert sock.sent == [b'j/activewindow'], sock.sent
 
 
-def test_hyprland_ipc_stops_at_complete_json_on_open_socket():
-    """A complete JSON reply ends the read even when the server keeps the socket open."""
+def test_hyprland_ipc_reads_to_end_of_stream_and_parses_once():
+    """The reply is read to the end of the stream and parsed once, however
+    many of its pieces end in '}'; a server that keeps the connection open
+    after a complete reply runs into the query's deadline."""
+    title = 'probe } title }}' + 'x}' * 300 + ' end }'
+    reply = hyprland_reply(title)
+    cuts = [index + 1 for index, byte in enumerate(reply) if byte == ord('}')]
+    pieces = [reply[start:end] for start, end in zip([0] + cuts, cuts + [len(reply)]) if reply[start:end]]
+    assert len(pieces) > 300 and all(piece.endswith(b'}') for piece in pieces[:-1])
+    parses = []
+    saved_loads = json.loads
+    def counted_loads(*args, **kw):
+        parses.append(1)
+        return saved_loads(*args, **kw)
+    wc_mod.json.loads = counted_loads
+    try:
+        with hyprland_env():
+            ctx = hyprland_provider(FakeSocket(pieces)).get_window_context()
+    finally:
+        wc_mod.json.loads = saved_loads
+    assert ctx['wm_name'] == title, ctx
+    assert len(parses) == 1, len(parses)
+
+    class OpenAfterReply(FakeSocket):
+        def recv(self, size):
+            if not self.pieces:
+                raise socket.timeout('timed out')
+            return FakeSocket.recv(self, size)
     reply = hyprland_reply('probe title }')
-    sock = FakeSocket([reply[:14], reply[14:]], closes=False)
-    ctx = hyprland_provider(sock).get_active_wdw_ctx_hypr_ipc()
-    assert ctx['wm_name'] == 'probe title }', ctx
+    provider = hyprland_provider(OpenAfterReply([reply[:14], reply[14:]]))
+    with hyprland_env():
+        ctx = provider.get_window_context()
+    assert ctx == wc_mod.NO_CONTEXT_WAS_ERROR, ctx
+    assert len(LOG) == 1 and 'did not answer in time' in LOG[0], LOG
+    assert time.monotonic() < provider.backoff_until
 
 
 def test_hyprland_ipc_invalid_utf8_and_bound():
     """Invalid bytes decode with replacement; the read stops at its bound."""
     reply = b'{"class": "probeclass", "title": "bad \xff title"}'
-    ctx = hyprland_provider(FakeSocket([reply])).get_active_wdw_ctx_hypr_ipc()
-    assert ctx['wm_name'] == 'bad \ufffd title', ctx
+    with hyprland_env():
+        ctx = hyprland_provider(FakeSocket([reply])).get_window_context()
+    assert ctx['wm_name'] == 'bad � title', ctx
 
     provider = hyprland_provider(FakeSocket([b'x' * 100], closes=False))
     provider._MAX_IPC_REPLY_BYTES = 64
-    ctx = provider.get_active_wdw_ctx_hypr_ipc()
-    assert ctx['wm_name'] == 'hyprIPC_no_window', ctx
-    assert sum(provider.sock.recv_sizes) == 64, provider.sock.recv_sizes
+    with hyprland_env():
+        ctx = provider.get_window_context()
+    assert ctx == wc_mod.NO_CONTEXT_WAS_ERROR, ctx
+    # One byte past the limit is read, to know the reply is too long, and no more
+    assert sum(provider.opened[0].recv_sizes) == 65, provider.opened[0].recv_sizes
+    assert len(LOG) == 1 and 'more than 64 bytes' in LOG[0], LOG
+
+
+def hyprland_reply_of_size(size, wm_class='probeclass'):
+    """A valid reply of exactly `size` bytes, its title mixing ASCII and
+    multi-byte text with one irregular run."""
+    head = hyprland_reply('', wm_class)
+    title = bytearray()
+    units = ['ab', 'é', '日本', 'x', 'Лz']
+    index = 0
+    while len(head) + len(title) < size - 8:
+        title += units[(index * 2 + index // 5) % len(units)].encode()
+        index += 1
+    title += b'q' * (size - len(head) - len(title))
+    reply = head[:-2] + bytes(title) + head[-2:]
+    assert len(reply) == size, len(reply)
+    return reply
+
+
+def test_hyprland_ipc_reply_size_limit():
+    """A reply of exactly the limit is used; one byte past it is an unusable
+    reply, logged once with the limit."""
+    limit = Wl_Hyprland_WindowContext._MAX_IPC_REPLY_BYTES
+    assert limit == 256 * 1024
+    at_limit = hyprland_reply_of_size(limit)
+    with hyprland_env():
+        ctx = hyprland_provider(FakeSocket([at_limit])).get_window_context()
+    assert ctx['wndw_ctxt_error'] is False and len(ctx['wm_name']) > 100000, ctx['wndw_ctxt_error']
+    assert LOG == [], LOG
+
+    past = hyprland_reply_of_size(limit + 1)
+    provider = hyprland_provider(*[FakeSocket([past]) for _ in range(3)])
+    with hyprland_env():
+        results = [provider.get_window_context() for _ in range(3)]
+    assert all(ctx == wc_mod.NO_CONTEXT_WAS_ERROR for ctx in results), results
+    assert len(LOG) == 1 and f'more than {limit} bytes' in LOG[0], LOG
+
+
+def test_hyprland_ipc_deeply_nested_reply_is_an_error():
+    """JSON nested past the parser's recursion limit is an unusable reply,
+    not a RecursionError out of the provider; the reviewer's 400 kB shape is
+    over the size limit and never parsed."""
+    nested = b'{"a":' + b'[' * 100000 + b']' * 100000 + b'}'
+    assert len(nested) <= Wl_Hyprland_WindowContext._MAX_IPC_REPLY_BYTES
+    with hyprland_env():
+        ctx = hyprland_provider(FakeSocket([nested])).get_window_context()
+    assert ctx == wc_mod.NO_CONTEXT_WAS_ERROR, ctx
+    assert len(LOG) == 1 and 'not a usable JSON object' in LOG[0], LOG
+
+    LOG.clear()
+    reviewer_shape = b'{"a":' + b'[' * 200000 + b']' * 200000 + b'}'
+    with hyprland_env():
+        ctx = hyprland_provider(FakeSocket([reviewer_shape])).get_window_context()
+    assert ctx == wc_mod.NO_CONTEXT_WAS_ERROR, ctx
+    assert len(LOG) == 1 and 'more than' in LOG[0], LOG
+
+
+def test_hyprland_ipc_new_socket_per_query_and_bad_title_does_not_stick():
+    """Every query opens and closes its own socket; a title with invalid
+    UTF-8 does not affect the queries after it, and logs nothing."""
+    replies = [
+        hyprland_reply('first window'),
+        b'{"class": "probeclass", "title": "bad \xff\xfe title"}',
+        hyprland_reply('third window'),
+        hyprland_reply('third window'),
+        hyprland_reply('other app window', wm_class='otherclass'),
+        hyprland_reply('third window'),
+    ]
+    socks = [FakeSocket([reply]) for reply in replies]
+    provider = hyprland_provider(*socks)
+    with hyprland_env():
+        names = [provider.get_window_context()['wm_name'] for _ in socks]
+    assert names == ['first window', 'bad �� title', 'third window',
+                     'third window', 'other app window', 'third window'], names
+    assert provider.opened == socks
+    assert all(sock.closed for sock in socks)
+    assert LOG == [], LOG
+
+
+def test_hyprland_ipc_no_window_answers():
+    """'{}' and an object without a class are 'no window', not an error."""
+    for reply in (b'{}', b'{"title": "only a title"}', b'  {}\n'):
+        with hyprland_env():
+            ctx = hyprland_provider(FakeSocket([reply])).get_window_context()
+        assert ctx == {'wm_class': 'hyprpy_no_window', 'wm_name': 'hyprpy_no_window',
+                       'wndw_ctxt_error': False}, (reply, ctx)
+
+
+def test_hyprland_ipc_malformed_replies_are_errors():
+    """Empty, cut off, not JSON, or not an object: the error context, and the
+    log line names the reply. Never a guess that no window has focus."""
+    cut = hyprland_reply('a title that is cut off')
+    cases = [
+        (b'', "''"),
+        (b'  \n', "'  \\n'"),
+        (cut[:len(cut) // 2], "'" + cut[:len(cut) // 2].decode() + "'"),
+        (b'unknown request', "'unknown request'"),
+        (b'["probeclass", "not an object"]', '["probeclass", "not an object"]'),
+        (b'42', "'42'"),
+        (b'"probeclass"', '"probeclass"'),
+        (b'{"class": "probeclass", "title": "x"} trailing', 'trailing'),
+    ]
+    for reply, shown in cases:
+        LOG.clear()
+        with hyprland_env():
+            ctx = hyprland_provider(FakeSocket([reply])).get_window_context()
+        assert ctx == wc_mod.NO_CONTEXT_WAS_ERROR, (reply, ctx)
+        assert len(LOG) == 1, (reply, LOG)
+        assert 'not a usable JSON object' in LOG[0] and shown in LOG[0], (reply, LOG)
+
+
+def test_hyprland_ipc_problem_logged_on_change_only():
+    """A missing socket is logged once over many queries, a different problem
+    once more, and recovery once; no line per query."""
+    missing = OSError("No Hyprland command socket accepted a connection, tried: '/run/probe/x'")
+    socks = ([missing] * 7 + [FakeSocket([hyprland_reply('window one')])]
+             + [FakeSocket([b'unknown request']) for _ in range(3)] + [missing] * 2
+             + [FakeSocket([hyprland_reply('window two')]) for _ in range(2)])
+    provider = hyprland_provider(*socks)
+    infos = []
+    saved_info = wc_mod.info
+    wc_mod.info = lambda *args, **kw: infos.append(' '.join(str(a) for a in args))
+    try:
+        with hyprland_env():
+            results = [provider.get_window_context() for _ in socks]
+    finally:
+        wc_mod.info = saved_info
+    flags = [ctx['wndw_ctxt_error'] for ctx in results]
+    assert flags == [True] * 7 + [False] + [True] * 5 + [False] * 2, flags
+    assert results[7]['wm_name'] == 'window one' and results[-1]['wm_name'] == 'window two', results
+    assert len(LOG) == 3, LOG
+    assert 'No Hyprland command socket' in LOG[0] and 'unknown request' in LOG[1], LOG
+    assert 'No Hyprland command socket' in LOG[2], LOG
+    assert len(infos) == 2 and all('works again' in line for line in infos), infos
+
+
+def short_socket_folder():
+    """A new folder for test sockets with paths well under the AF_UNIX limit
+    of 108 bytes: in the runtime folder, else '/tmp'. Skips the test, saying
+    why, when neither gives a short enough path."""
+    longest = os.path.join('run', 'hypr', HYPR_SIGNATURE, '.socket.sock')
+    for base in (os.environ.get('XDG_RUNTIME_DIR'), '/tmp'):
+        if not base or not os.path.isdir(base) or not os.access(base, os.W_OK):
+            continue
+        folder = tempfile.mkdtemp(prefix='hx-', dir=base)
+        if len(os.path.join(folder, longest)) < 100:
+            return folder
+        os.rmdir(folder)
+    raise unittest.SkipTest('no writable folder gives a Unix socket path under 100 bytes '
+                            '(tried $XDG_RUNTIME_DIR and /tmp)')
+
+
+class StallingServer:
+    """A Unix socket server on its own thread: it accepts and counts
+    connections, and while `stalling` holds them without answering."""
+    def __init__(self, path):
+        self.path = path
+        self.stalling = True
+        self.accepted = 0
+        self.held = []
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(path)
+        self.server.listen(16)
+        self.server.settimeout(0.05)
+        self.running = True
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while self.running:
+            try:
+                conn, _ = self.server.accept()
+            except socket.timeout:
+                continue
+            self.accepted += 1
+            if self.stalling:
+                self.held.append(conn)
+                continue
+            conn.settimeout(2)
+            conn.recv(64)
+            conn.sendall(hyprland_reply('answering again'))
+            conn.close()
+
+    def stop(self):
+        self.running = False
+        self.thread.join(5)
+        for conn in self.held:
+            conn.close()
+        self.server.close()
+
+
+def test_hyprland_ipc_backs_off_after_a_timeout():
+    """A server that never answers costs one timeout, then the provider answers
+    with the error context at once until the back-off ends, and resumes when
+    the server answers again. One log line per state change."""
+    work = short_socket_folder()
+    sock_path = os.path.join(work, 'hypr', HYPR_SIGNATURE, '.socket.sock')
+    os.makedirs(os.path.dirname(sock_path))
+    server = StallingServer(sock_path)
+    infos = []
+    saved_info = wc_mod.info
+    wc_mod.info = lambda *args, **kw: infos.append(' '.join(str(a) for a in args))
+    try:
+        provider = Wl_Hyprland_WindowContext()
+        provider._IPC_TIMEOUT_SECONDS = 0.05
+        provider._IPC_BACKOFF_SECONDS = 0.5
+        with hyprland_env(runtime_dir=work):
+            first = provider.get_window_context()
+            stalled = [provider.get_window_context() for _ in range(200)]
+            assert time.monotonic() < provider.backoff_until, 'the queries outlasted the back-off'
+            # One connection for the first query; the 200 after it never touched the socket
+            assert server.accepted == 1, server.accepted
+            assert first == wc_mod.NO_CONTEXT_WAS_ERROR, first
+            assert all(ctx == wc_mod.NO_CONTEXT_WAS_ERROR for ctx in stalled)
+            assert len(LOG) == 1 and 'did not answer in time' in LOG[0], LOG
+
+            server.stalling = False
+            deadline = time.monotonic() + 5
+            while time.monotonic() < provider.backoff_until:
+                assert time.monotonic() < deadline, 'back-off did not end'
+                time.sleep(0.02)
+            ctx = provider.get_window_context()
+            assert ctx['wm_name'] == 'answering again', ctx
+            assert server.accepted == 2, server.accepted
+            assert len(LOG) == 1 and len(infos) == 1 and 'works again' in infos[0], (LOG, infos)
+    finally:
+        wc_mod.info = saved_info
+        server.stop()
+        shutil.rmtree(work)
+
+
+def test_hyprland_ipc_deadline_covers_the_whole_query():
+    """A reply that trickles in stops at the query's deadline, not after one
+    timeout per read."""
+    clock = [100.0]
+    class FakeTime:
+        @staticmethod
+        def monotonic():
+            return clock[0]
+    class TricklingSocket(FakeSocket):
+        def recv(self, size):
+            self.recv_sizes.append(size)
+            clock[0] += 0.03      # each byte arrives 30 ms after the last
+            return b'{'
+    sock = TricklingSocket([])
+    provider = hyprland_provider(sock)
+    saved_time = wc_mod.time
+    wc_mod.time = FakeTime
+    try:
+        with hyprland_env():
+            ctx = provider.get_window_context()
+            again = provider.get_window_context()     # inside the back-off: no socket wanted
+    finally:
+        wc_mod.time = saved_time
+    assert ctx == again == wc_mod.NO_CONTEXT_WAS_ERROR, (ctx, again)
+    assert len(sock.recv_sizes) == 7, sock.recv_sizes   # 0.2 s / 0.03 s, then out of time
+    assert provider.opened == [sock] and sock.closed
+    assert len(LOG) == 1 and 'did not answer in time' in LOG[0], LOG
+
+
+def test_hyprland_ipc_signature_unset_is_an_error_without_guessing():
+    """With the signature unset nothing is opened, even when one instance folder exists."""
+    work = short_socket_folder()
+    try:
+        os.makedirs(os.path.join(work, 'hypr', 'lone_instance_1765600000_77'))
+        provider = Wl_Hyprland_WindowContext()
+        provider._open_socket = lambda signature: (_ for _ in ()).throw(
+            AssertionError('a socket was opened without a signature'))
+        with hyprland_env(signature=None, runtime_dir=work):
+            first = provider.get_window_context()
+            second = provider.get_window_context()
+        assert first == second == wc_mod.NO_CONTEXT_WAS_ERROR, (first, second)
+        assert len(LOG) == 1 and "'HYPRLAND_INSTANCE_SIGNATURE' is not set" in LOG[0], LOG
+    finally:
+        shutil.rmtree(work)
+
+
+def test_hyprland_ipc_socket_locations_in_order():
+    """Real Unix sockets: the runtime folder first, '/tmp/hypr' (here a stand-in
+    folder) second, the first that accepts wins, and a socket that appears
+    after the provider was made is found by the next query."""
+    work = short_socket_folder()
+    runtime_dir = os.path.join(work, 'run')
+    legacy_dir = os.path.join(work, 'legacy')
+    new_path = os.path.join(runtime_dir, 'hypr', HYPR_SIGNATURE, '.socket.sock')
+    old_path = os.path.join(legacy_dir, HYPR_SIGNATURE, '.socket.sock')
+    listeners = []
+
+    def listen(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(4)
+        server.settimeout(5)    # a query that goes elsewhere fails the test, not hangs it
+        listeners.append(server)
+        return server
+
+    def query(provider, server, title):
+        """One query against `server`, which answers once from this thread."""
+        result = {}
+        def ask():
+            result['ctx'] = provider.get_window_context()
+        asker = threading.Thread(target=ask)
+        asker.start()
+        conn, _ = server.accept()
+        conn.settimeout(2)
+        result['request'] = conn.recv(64)
+        conn.sendall(hyprland_reply(title))
+        conn.close()
+        asker.join(5)
+        assert not asker.is_alive(), 'query did not finish'
+        return result
+
+    try:
+        provider = Wl_Hyprland_WindowContext()
+        provider._LEGACY_SOCKET_BASE = legacy_dir
+        with hyprland_env(runtime_dir=runtime_dir):
+            ctx = provider.get_window_context()         # neither location yet
+            assert ctx == wc_mod.NO_CONTEXT_WAS_ERROR, ctx
+            assert len(LOG) == 1 and new_path in LOG[0] and old_path in LOG[0], LOG
+
+            old_server = listen(old_path)               # old location appears late
+            result = query(provider, old_server, 'from the old folder')
+            assert result['ctx']['wm_name'] == 'from the old folder', result
+            assert result['request'] == b'j/activewindow', result
+
+            new_server = listen(new_path)               # both: the runtime folder wins
+            result = query(provider, new_server, 'from the runtime folder')
+            assert result['ctx']['wm_name'] == 'from the runtime folder', result
+            assert len(LOG) == 1, LOG
+    finally:
+        for server in listeners:
+            server.close()
+        shutil.rmtree(work)
+
+
+def strict_log_line(*args, **kw):
+    """A logger that writes like a strict UTF-8 stream: a lone surrogate raises."""
+    line = ' '.join(str(a) for a in args)
+    line.encode('utf-8')
+    LOG.append(line)
+
+
+def test_hyprland_ipc_outside_values_logged_through_ascii():
+    """A signature with a byte that is not UTF-8 (a surrogate in os.environ)
+    reaches the log escaped, on a logger that encodes strictly."""
+    work = short_socket_folder()
+    saved_error = wc_mod.error
+    wc_mod.error = strict_log_line
+    try:
+        with hyprland_env(signature='probe\udcffsig', runtime_dir=work):
+            provider = Wl_Hyprland_WindowContext()
+            provider._LEGACY_SOCKET_BASE = os.path.join(work, 'legacy')
+            first = provider.get_window_context()
+            second = provider.get_window_context()
+    finally:
+        wc_mod.error = saved_error
+        shutil.rmtree(work)
+    assert first == second == wc_mod.NO_CONTEXT_WAS_ERROR, (first, second)
+    assert len(LOG) == 1, LOG
+    assert 'No Hyprland command socket found' in LOG[0] and 'probe\\udcffsig' in LOG[0], LOG
+
+
+def test_hyprland_ipc_failed_log_is_tried_again():
+    """A log call that raises does not mark the problem as logged: the next
+    query logs it."""
+    calls = []
+    def failing_once(*args, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError('probe: log stream closed')
+        LOG.append(' '.join(str(a) for a in args))
+    missing = OSError("No Hyprland command socket found, looked for: '/run/probe/x'")
+    provider = hyprland_provider(missing, missing, missing)
+    saved_error = wc_mod.error
+    wc_mod.error = failing_once
+    try:
+        with hyprland_env():
+            try:
+                provider.get_window_context()
+                raised = False
+            except OSError:
+                raised = True
+            assert raised and provider.problem_kind is None, provider.problem_kind
+            results = [provider.get_window_context() for _ in range(2)]
+    finally:
+        wc_mod.error = saved_error
+    assert all(ctx == wc_mod.NO_CONTEXT_WAS_ERROR for ctx in results), results
+    assert len(LOG) == 1 and 'No Hyprland command socket found' in LOG[0], LOG
+
+
+def test_hyprland_ipc_refusing_or_full_socket_takes_the_back_off():
+    """A socket file whose server never accepts (connection queue of one) is
+    'not answering' and takes the back-off, once its queue is full too; a
+    socket file nobody listens on is refused, also 'not answering'; only no
+    socket file at all is 'not found'."""
+    work = short_socket_folder()
+    sock_path = os.path.join(work, 'hypr', HYPR_SIGNATURE, '.socket.sock')
+    os.makedirs(os.path.dirname(sock_path))
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(sock_path)
+    server.listen(1)
+    try:
+        provider = Wl_Hyprland_WindowContext()
+        provider._LEGACY_SOCKET_BASE = os.path.join(work, 'legacy')
+        provider._IPC_TIMEOUT_SECONDS = 0.05
+        lines = []
+        with hyprland_env(runtime_dir=work):
+            for _ in range(5):
+                provider.backoff_until = 0.0
+                provider.problem_kind = None
+                LOG.clear()
+                started = time.monotonic()
+                ctx = provider.get_window_context()
+                lines.append((time.monotonic() - started, list(LOG)))
+                assert ctx == wc_mod.NO_CONTEXT_WAS_ERROR, ctx
+                assert time.monotonic() < provider.backoff_until, 'no back-off'
+        details = [log[0] for _, log in lines]
+        assert all(len(log) == 1 for _, log in lines), lines
+        assert 'did not answer in time' in details[0], details
+        # Once the queue is full, connect fails at once and names the path
+        full = [line for line in details if 'its connection queue is full' in line]
+        assert full and all('Hyprland is not answering on' in line and sock_path in line
+                            for line in full), details
+        assert not any('No Hyprland command socket' in line for line in details), details
+
+        server.close()      # the socket file stays, nobody listens: refused
+        provider.backoff_until = 0.0
+        provider.problem_kind = None
+        LOG.clear()
+        with hyprland_env(runtime_dir=work):
+            ctx = provider.get_window_context()
+        assert len(LOG) == 1 and 'not answering' in LOG[0] and 'connection refused' in LOG[0], LOG
+        assert time.monotonic() < provider.backoff_until
+
+        os.unlink(sock_path)    # no socket file anywhere: not found, no back-off
+        provider.backoff_until = 0.0
+        LOG.clear()
+        with hyprland_env(runtime_dir=work):
+            ctx = provider.get_window_context()
+        assert len(LOG) == 1 and 'No Hyprland command socket found' in LOG[0], LOG
+        assert provider.backoff_until == 0.0
+    finally:
+        server.close()
+        shutil.rmtree(work)
+
+
+def test_hyprland_ipc_runtime_folder_fallback():
+    """Without XDG_RUNTIME_DIR (unset or empty) the runtime folder is
+    '/run/user/<uid>', as hyprctl assumes, before '/tmp/hypr'."""
+    expected = [f'/run/user/{os.getuid()}/hypr/{HYPR_SIGNATURE}/.socket.sock',
+                f'/tmp/hypr/{HYPR_SIGNATURE}/.socket.sock']
+    for runtime_dir in (None, ''):
+        with hyprland_env(runtime_dir=runtime_dir):
+            paths = Wl_Hyprland_WindowContext()._socket_paths(HYPR_SIGNATURE)
+        assert paths == expected, (runtime_dir, paths)
+    with hyprland_env(runtime_dir='/run/probe'):
+        paths = Wl_Hyprland_WindowContext()._socket_paths(HYPR_SIGNATURE)
+    assert paths[0] == HYPR_FAKE_PATH, paths
 
 
 # ---------------------------------------------------------------------------
@@ -665,8 +1211,22 @@ def main():
         test_key_context_bytes_title_matches_without_raising,
         test_key_context_does_not_mutate_shared_error_context,
         test_hyprland_ipc_reads_whole_reply_across_a_cut_character,
-        test_hyprland_ipc_stops_at_complete_json_on_open_socket,
+        test_hyprland_ipc_reads_to_end_of_stream_and_parses_once,
+        test_hyprland_ipc_reply_size_limit,
+        test_hyprland_ipc_deeply_nested_reply_is_an_error,
+        test_hyprland_ipc_outside_values_logged_through_ascii,
+        test_hyprland_ipc_failed_log_is_tried_again,
+        test_hyprland_ipc_refusing_or_full_socket_takes_the_back_off,
+        test_hyprland_ipc_runtime_folder_fallback,
         test_hyprland_ipc_invalid_utf8_and_bound,
+        test_hyprland_ipc_new_socket_per_query_and_bad_title_does_not_stick,
+        test_hyprland_ipc_no_window_answers,
+        test_hyprland_ipc_malformed_replies_are_errors,
+        test_hyprland_ipc_problem_logged_on_change_only,
+        test_hyprland_ipc_backs_off_after_a_timeout,
+        test_hyprland_ipc_deadline_covers_the_whole_query,
+        test_hyprland_ipc_signature_unset_is_an_error_without_guessing,
+        test_hyprland_ipc_socket_locations_in_order,
         test_dispatch_failure_message_says_event_dropped,
         test_raising_provider_passes_keys_through_unmapped,
     ]
@@ -677,6 +1237,9 @@ def main():
             test()
             passed_cnt += 1
             print(f'  PASS: {test.__name__}')
+        except unittest.SkipTest as reason:
+            passed_cnt += 1
+            print(f'  SKIP: {test.__name__} -- {reason}')
         except AssertionError as exc:
             print(f'  FAIL: {test.__name__} -- {exc}')
         finally:
