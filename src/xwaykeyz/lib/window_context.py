@@ -1355,18 +1355,19 @@ def _decode_compound_text(data: bytes):
     return _decode_compound_text_limited(data)[0]
 
 
-def _decode_compound_text_limited(data: bytes):
+def _decode_compound_text_limited(data: bytes, cut=False):
     """
     _decode_compound_text, returning (text, cut): cut is True when the value
     was longer than _COMPOUND_TEXT_MAX_BYTES and only that many bytes were
-    decoded. The cut is handled where the parser meets it: a UTF-8 or extended
+    decoded, or when the caller says `data` is already the start of a longer
+    value (a bounded property read). The cut is handled where the parser meets it: a UTF-8 or extended
     segment cut in the middle decodes what it has (a character cut in two gives
     at most one U+FFFD), and only where the parser is looking for a control
     sequence, in the last run of GR text, is a control sequence cut before its
     final byte dropped.
     """
-    cut = len(data) > _COMPOUND_TEXT_MAX_BYTES
-    if cut:
+    if len(data) > _COMPOUND_TEXT_MAX_BYTES:
+        cut = True
         data = data[:_COMPOUND_TEXT_MAX_BYTES]
     if b'\x1b' not in data and b'\x9b' not in data:
         return data.decode('iso8859-1'), cut
@@ -1433,9 +1434,14 @@ def _parse_wm_class(text):
 class Xorg_WindowContext(WindowContextProviderInterface):
     """Window context provider object for X11/Xorg environments"""
 
-    # Property length to ask for in the first request, in 32-bit units. A longer
-    # value takes a second request (python-xlib's default asks for only 40 bytes).
-    _TEXT_PROPERTY_SIZEHINT = 256
+    # Most bytes read of a title (_NET_WM_NAME, WM_NAME) or WM_CLASS. Each is
+    # read with one GetProperty request for that many bytes (in the protocol's
+    # 4-byte units); the reply's bytes_after tells how much more the property
+    # holds, without fetching it. A value up to this size is read whole, and
+    # decoded as a whole: compound text then has its own, smaller decoding
+    # limit (_COMPOUND_TEXT_MAX_BYTES). A longer value is cut here and logged.
+    # Real titles reach several kB (a CJK dialog title of 12 kB was seen).
+    _PROPERTY_READ_MAX_BYTES = 65536
     # Bound on the remembered (window, message) pairs for once-per-window logging
     _MAX_LOGGED_WINDOW_NOTES = 256
     # Most parent steps the walk from the focused window to the window with the
@@ -1573,7 +1579,8 @@ class Xorg_WindowContext(WindowContextProviderInterface):
                 focus_proxy = wmclass is not None and "FocusProxy" in wmclass
                 if not focus_proxy:
                     # use _NET_WM_NAME string instead of WM_NAME to bypass (COMPOUND_TEXT) encoding problems
-                    title = self._read_property_bytes(window, self._display.get_atom("_NET_WM_NAME"))
+                    title = self._read_property_bytes(window, self._display.get_atom("_NET_WM_NAME"),
+                                                      '_NET_WM_NAME')
                     if wmclass is not None or title is not None:
                         return window, self._decode_property(window, '_NET_WM_NAME', title), wmclass
                 if steps == self._MAX_WINDOW_WALK_STEPS:
@@ -1598,22 +1605,40 @@ class Xorg_WindowContext(WindowContextProviderInterface):
             window = parent_window
         return None, None, None     # not reached: the loop returns at the last step
 
-    def _read_property_bytes(self, window, atom):
+    def _read_property_bytes(self, window, atom, name, max_bytes=None):
         """
-        Return (value, type atom) of an 8-bit property, the value as bytes (or
-        str if python-xlib already decoded it), or None when it is not set or not 8-bit.
+        Return (value, type atom, cut) of an 8-bit property, the value as bytes
+        (or str if python-xlib already decoded it), or None when it is not set
+        or not 8-bit. One GetProperty request reads at most max_bytes, by
+        default _PROPERTY_READ_MAX_BYTES (python-xlib's get_full_property
+        fetches the whole rest of the value in a second one); cut is True when
+        the property holds more, which is logged once per window and property
+        with its size, and the value is then its first max_bytes bytes.
         """
-        prop = window.get_full_property(atom, self.X.AnyPropertyType,
-                                        sizehint=self._TEXT_PROPERTY_SIZEHINT)
+        if max_bytes is None:
+            max_bytes = self._PROPERTY_READ_MAX_BYTES
+        prop = window.get_property(atom, self.X.AnyPropertyType, 0, -(-max_bytes // 4))
         if prop is None or prop.format != 8:
             return None
         data = prop.value
+        size = len(data) + prop.bytes_after
+        cut = size > max_bytes
+        if cut:
+            self._log_once_per_window(window,
+                f'{name} holds {size} bytes; only the first {max_bytes} are read',
+                key=('property cut', name))
         if isinstance(data, str):
-            return data, prop.property_type
-        return bytes(data), prop.property_type
+            return data[:max_bytes], prop.property_type, cut
+        return bytes(data[:max_bytes]), prop.property_type, cut
 
-    def _decode_text(self, window, name, data, prop_type):
-        """Decode property bytes of any type to str, never raising on the content."""
+    def _decode_text(self, window, name, data, prop_type, cut=False):
+        """
+        Decode property bytes of any type to str, never raising on the content.
+        cut says `data` is the start of a longer value (a bounded read): a
+        character or control sequence it cuts off is decoded as a cut one:
+        UTF-8 gives one U+FFFD for it, and other types are guessed as UTF-8,
+        with one U+FFFD for a character cut at the end.
+        """
         if prop_type == self._display.get_atom('UTF8_STRING'):
             return data.decode('utf-8', 'replace')
         if prop_type == self.Xatom.STRING:
@@ -1622,12 +1647,16 @@ class Xorg_WindowContext(WindowContextProviderInterface):
             # Any other type (TEXT, an arbitrary atom): UTF-8 if it is valid UTF-8
             try:
                 return data.decode('utf-8')
-            except UnicodeDecodeError:
-                pass
-        text, cut = _decode_compound_text_limited(data)
-        if cut:
+            except UnicodeDecodeError as err:
+                # Valid up to a character the read cut off: one U+FFFD for it,
+                # as UTF8_STRING gives, not a reading as compound text
+                if cut and err.reason == 'unexpected end of data' and err.end == len(data):
+                    return data[:err.start].decode('utf-8') + '\ufffd'
+        text, _ = _decode_compound_text_limited(data, cut)
+        if len(data) > _COMPOUND_TEXT_MAX_BYTES:
+            # (a part of a value the read cut has no known size)
             self._log_once_per_window(window,
-                f'{name} holds {len(data)} bytes of compound text; '
+                f'{name} holds {"more than " if cut else ""}{len(data)} bytes of compound text; '
                 f'only the first {_COMPOUND_TEXT_MAX_BYTES} are decoded',
                 key=('compound text cut', name))
         return text
@@ -1636,17 +1665,17 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         """Decode what _read_property_bytes returned to str; None stays None."""
         if prop is None:
             return None
-        data, prop_type = prop
+        data, prop_type, cut = prop
         if isinstance(data, str):
             return data
-        return self._decode_text(window, name, data, prop_type)
+        return self._decode_text(window, name, data, prop_type, cut)
 
     def _read_text_property(self, window, atom, name):
         """
         Read a text property of any type and decode it to str, never raising on
         the content. Returns None when the property is not set or not 8-bit.
         """
-        return self._decode_property(window, name, self._read_property_bytes(window, atom))
+        return self._decode_property(window, name, self._read_property_bytes(window, atom, name))
 
     def _read_wm_class(self, window):
         """
@@ -1667,11 +1696,17 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         Each part starts in the initial state: a GR designation does not carry
         over a NUL, and for TEXT and other types each part is tested for valid
         UTF-8 on its own.
+
+        At most _PROPERTY_READ_MAX_BYTES are read. Past that, a class part
+        whose NUL is not within the read, or an instance part that runs past
+        it, leaves the class unknown: ''. Keymap conditions are regular
+        expressions on the class, so a prefix could match a condition the
+        real class does not.
         """
-        prop = self._read_property_bytes(window, self.Xatom.WM_CLASS)
+        prop = self._read_property_bytes(window, self.Xatom.WM_CLASS, 'WM_CLASS')
         if prop is None:
             return None
-        data, prop_type = prop
+        data, prop_type, cut = prop
         if isinstance(data, str):
             return _parse_wm_class(data)
         if not data:
@@ -1682,17 +1717,26 @@ class Xorg_WindowContext(WindowContextProviderInterface):
         # no reference defines. A NUL inside compound text segment data
         # therefore ends the part.
         first_nul = data.find(b'\0')
+        if first_nul < 0 and cut:
+            # The instance part runs past the bytes read (it is cut, and
+            # logged): the class after it is not known
+            return self._decode_text(window, 'WM_CLASS instance', data, prop_type, cut), ''
         if first_nul < 0:
             only = self._decode_text(window, 'WM_CLASS', data, prop_type)
             if not only:
                 return None
             return only, only
-        if first_nul == len(data) - 1:
+        if first_nul == len(data) - 1 and not cut:
             only = self._decode_text(window, 'WM_CLASS', data[:first_nul], prop_type)
             return only, only
         second_nul = data.find(b'\0', first_nul + 1)
-        class_end = second_nul if second_nul >= 0 else len(data)
         instance = self._decode_text(window, 'WM_CLASS instance', data[:first_nul], prop_type)
+        if second_nul < 0 and cut:
+            # The class part runs past the bytes read: it is not known. Keymap
+            # conditions are regular expressions on the class, so a prefix
+            # could match a condition the real class does not.
+            return instance, ''
+        class_end = second_nul if second_nul >= 0 else len(data)
         wm_class = self._decode_text(window, 'WM_CLASS class', data[first_nul + 1:class_end], prop_type)
         return instance, wm_class
 

@@ -55,6 +55,7 @@ from Xlib.error import BadWindow
 from evdev import InputEvent, ecodes
 
 from lib.uinput_stub import UInputStub
+from lib.x_property_reply import property_reply
 
 from xwaykeyz import input as input_mod
 from xwaykeyz import transform
@@ -121,7 +122,7 @@ class FakeTree:
 
 
 class FakeWindow:
-    """Answers get_full_property() from a dict, like a window on an X server."""
+    """Answers get_property() from a dict, like a window on an X server."""
     next_id = 0x400001
 
     def __init__(self, props, parent=None, raises=None):
@@ -131,18 +132,18 @@ class FakeWindow:
         self.parent = parent
         self.raises = raises
         self.reads = []
-        self.sizehints = []
+        self.requests = []
 
-    def get_full_property(self, atom, prop_type, sizehint=10):
+    def get_property(self, atom, prop_type, long_offset, long_length):
         self.reads.append(atom)
-        self.sizehints.append((atom, sizehint))
+        self.requests.append((atom, long_offset, long_length))
         if self.raises is not None:
             raise self.raises
         prop = self.props.get(atom)
-        # Like the server: a type mismatch returns the actual type and no data
-        if prop is not None and prop_type != X.AnyPropertyType and prop_type != prop.property_type:
-            return FakeProperty(prop.property_type, b'', prop.format)
-        return prop
+        if prop is None:
+            return None
+        return property_reply(prop.property_type, prop.format, prop.value,
+                              prop_type, long_offset, long_length)
 
     def query_tree(self):
         return FakeTree(self.parent)
@@ -389,10 +390,10 @@ def test_x11_read_errors_do_not_escape():
 
     # The window dies between the walk and the WM_NAME fallback read
     class DyingWindow(FakeWindow):
-        def get_full_property(self, atom, prop_type, sizehint=10):
+        def get_property(self, atom, prop_type, long_offset, long_length):
             if atom == WM_NAME:
                 raise bad_window_error()
-            return FakeWindow.get_full_property(self, atom, prop_type, sizehint)
+            return FakeWindow.get_property(self, atom, prop_type, long_offset, long_length)
 
     window = DyingWindow([CLASS_PROP])
     provider = make_provider(window)
@@ -411,11 +412,12 @@ def test_x11_focus_proxy_walk_and_single_read():
     assert parent.reads.count(NET_WM_NAME) == 1, parent.reads
     assert parent.reads.count(WM_CLASS) == 1, parent.reads
     assert len(parent.reads) == 2, parent.reads
-    # Title and class are asked for with a 256-unit (1 KiB) first request, not
-    # python-xlib's default of 10 units (40 bytes), which costs a second round trip
-    assert parent.sizehints == [(WM_CLASS, 256), (NET_WM_NAME, 256)], parent.sizehints
+    # Class and title are each read with one request, bounded by the provider's
+    # read limit in 4-byte units (see test_window_property_read.py)
+    class_units = title_units = -(-provider._PROPERTY_READ_MAX_BYTES // 4)
+    assert parent.requests == [(WM_CLASS, 0, class_units), (NET_WM_NAME, 0, title_units)], parent.requests
     # The proxy's class decides the step up; its title is never read
-    assert proxy.sizehints == [(WM_CLASS, 256)], proxy.sizehints
+    assert proxy.requests == [(WM_CLASS, 0, class_units)], proxy.requests
 
     nameless = FakeWindow([], parent=parent)
     parent.reads.clear()
@@ -911,7 +913,7 @@ def test_x11_compound_text_cut_is_logged_once_per_window():
         window.props[NET_WM_NAME] = FakeProperty(COMPOUND_TEXT, title + b'\xbf' * extra)
         ctx = provider.get_window_context()
         assert ctx['wm_name'] == 'П' * (wc_mod._COMPOUND_TEXT_MAX_BYTES - 3)
-    cut_lines = [line for line in LOG if 'compound text' in line]
+    cut_lines = [line for line in LOG if 'holds' in line]
     assert len(cut_lines) == 1, LOG
     assert '_NET_WM_NAME holds 6003 bytes' in cut_lines[0]
     assert f'first {wc_mod._COMPOUND_TEXT_MAX_BYTES}' in cut_lines[0]

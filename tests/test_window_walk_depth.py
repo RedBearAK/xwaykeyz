@@ -20,6 +20,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 from Xlib import X, Xatom
 from Xlib.error import BadWindow
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from lib.x_property_reply import property_reply
 from xwaykeyz.lib import window_context as wc_mod
 from xwaykeyz.lib.window_context import Xorg_WindowContext
 
@@ -71,7 +74,7 @@ class VanishedWindow(BadWindow):
 
 
 class WalkWindow:
-    """A window answering get_full_property() from a dict; `vanish_on` names
+    """A window answering get_property() from a dict; `vanish_on` names
     the call ('property' or 'tree') that raises BadWindow."""
     next_id = 0x600001
 
@@ -83,11 +86,15 @@ class WalkWindow:
         self.vanish_on = vanish_on
         self.reads = []
 
-    def get_full_property(self, atom, prop_type, sizehint=10):
+    def get_property(self, atom, prop_type, long_offset, long_length):
         if self.vanish_on == 'property':
             raise VanishedWindow()
         self.reads.append(atom)
-        return self.props.get(atom)
+        prop = self.props.get(atom)
+        if prop is None:
+            return None
+        return property_reply(prop.property_type, prop.format, prop.value,
+                              prop_type, long_offset, long_length)
 
     def query_tree(self):
         if self.vanish_on == 'tree':
@@ -231,9 +238,9 @@ def test_titles_are_decoded_only_for_the_window_returned():
     decoded = []
     saved_decode = wc_mod._decode_compound_text_limited
 
-    def counted_decode(data):
+    def counted_decode(data, *args):
         decoded.append(data)
-        return saved_decode(data)
+        return saved_decode(data, *args)
 
     app = WalkWindow([(NET_WM_NAME, COMPOUND_TEXT, b'\x1b-L\xbf app'),
                       (WM_CLASS, STRING, b'probeapp\0ProbeApp\0')])
