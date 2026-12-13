@@ -34,6 +34,9 @@ __version__ = '20261213'
 import os
 import sys
 import json
+import time
+import types
+import codecs
 import random
 import shutil
 import socket
@@ -249,6 +252,89 @@ def test_x11_wm_class_tolerant_reading():
     assert _parse_wm_class('inst\0cls\0') == ('inst', 'cls')
 
 
+# Each shape of raw WM_CLASS value: (label, type, raw bytes, pair or None).
+# None exactly where decoding the whole value and then splitting it (the rule
+# before the raw split, _parse_wm_class) gives None: an empty value, or one
+# without a NUL that decodes to ''. ESC N and ESC ( B are controls the compound
+# text decoder drops, so a part made of them decodes to ''.
+WM_CLASS_SHAPES = [
+    ('empty',                       STRING,         b'',                                None),
+    ('no NUL',                      STRING,         b'probeclass',                      ('probeclass', 'probeclass')),
+    ('no NUL, decodes to nothing',  COMPOUND_TEXT,  b'\x1bN\x1b(B',                     None),
+    ('no NUL, compound text',       COMPOUND_TEXT,  b'\x1b-Lprobe\xbf',                 ('probeП', 'probeП')),
+    ('one NUL, at the end',         STRING,         b'probeclass\0',                    ('probeclass', 'probeclass')),
+    ('one NUL, part is nothing',    COMPOUND_TEXT,  b'\x1bN\0',                         ('', '')),
+    ('only a NUL',                  STRING,         b'\0',                              ('', '')),
+    ('one NUL, in the middle',      STRING,         b'probeinst\0probeclass',           ('probeinst', 'probeclass')),
+    ('two NULs',                    STRING,         b'probeinst\0probeclass\0',         ('probeinst', 'probeclass')),
+    ('more NULs',                   UTF8_STRING,    b'probeinst\0probeclass\0extra\0', ('probeinst', 'probeclass')),
+    ('two NULs in a row',           STRING,         b'probeinst\0\0',                   ('probeinst', '')),
+    ('instance is nothing',         COMPOUND_TEXT,  b'\x1b(B\0probeclass\0',            ('', 'probeclass')),
+    ('class is nothing',            COMPOUND_TEXT,  b'probeinst\0\x1bN\0',              ('probeinst', '')),
+    ('both parts are nothing',      COMPOUND_TEXT,  b'\x1bN\0\x1b(B\0',                 ('', '')),
+]
+
+
+def test_x11_wm_class_shapes_keep_their_meaning():
+    """For each shape of raw WM_CLASS value, the pair (or None) read with the
+    raw split; None exactly where decoding first and splitting after gives
+    None, which is what sends the walk to the parent window."""
+    for label, prop_type, raw, expected in WM_CLASS_SHAPES:
+        window = FakeWindow([(WM_CLASS, prop_type, raw)])
+        provider = make_provider(window)
+        got = provider._read_wm_class(window)
+        assert got == expected, (label, got)
+        decoded_first = _parse_wm_class(provider._decode_text(window, 'WM_CLASS', raw, prop_type))
+        assert (got is None) == (decoded_first is None), (label, got, decoded_first)
+
+
+def test_x11_wm_class_parts_start_in_the_initial_state():
+    """Each WM_CLASS part is decoded on its own: a GR designation in the
+    instance does not carry over the NUL into the class, and for TEXT and
+    other types each part is tested for valid UTF-8 on its own. Decoding the
+    whole value first and splitting after gives the other values shown."""
+    cases = [
+        # ESC - L (ISO 8859-5 into GR) in the instance; the class reads Latin-1 (whole: 'clщБ')
+        (COMPOUND_TEXT, b'in\x1b-L\xe9\0cl\xe9\xb1\0',      ('inщ', 'clé±')),
+        # Latin-1 instance, UTF-8 class (whole: not UTF-8, so 'cafÃ©')
+        (TEXT,          b'\xe9t\xe9\0caf\xc3\xa9\0',         ('été', 'café')),
+        (ARBITRARY,     b'\xe9t\xe9\0caf\xc3\xa9\0',         ('été', 'café')),
+        # UTF-8 instance, Latin-1 class: the same either way
+        (TEXT,          b'caf\xc3\xa9\0\xe9t\xe9\0',         ('café', 'été')),
+    ]
+    for prop_type, raw, expected in cases:
+        window = FakeWindow([(WM_CLASS, prop_type, raw)])
+        assert make_provider(window)._read_wm_class(window) == expected, (raw, prop_type)
+    # Only an over-long control sequence: text now (a pair), where main dropped it (None)
+    for prop_type, raw in ((COMPOUND_TEXT, b'\x1b(   B'), (TEXT, b'\x9b' + b'1' * 17 + b']')):
+        window = FakeWindow([(WM_CLASS, prop_type, raw)])
+        text = raw.decode('iso8859-1')
+        assert make_provider(window)._read_wm_class(window) == (text, text), raw
+
+
+def test_x11_wm_class_shapes_through_the_walk():
+    """A nameless child window holding each shape of WM_CLASS under a named
+    parent: a class of None walks to the parent and reports its class and
+    title; any pair, even of empty parts, stops at the child."""
+    for label, prop_type, raw, expected in WM_CLASS_SHAPES:
+        LOG.clear()
+        parent = FakeWindow([(NET_WM_NAME, UTF8_STRING, b'probe parent'),
+                             (WM_CLASS, STRING, b'parentinst\0parentclass\0')])
+        child = FakeWindow([(WM_CLASS, prop_type, raw)], parent=parent)
+        provider = make_provider(child)
+        ctx = provider.get_window_context()
+        check_str_context(ctx)
+        if expected is None:
+            assert ctx == {'wm_class': 'parentclass', 'wm_name': 'probe parent',
+                           'wndw_ctxt_error': False}, (label, ctx)
+            assert provider.get_actual_window(child) is parent, label
+        else:
+            assert ctx['wm_class'] == expected[1], (label, ctx)
+            assert ctx['wm_name'] == 'ERR: Xorg_WindowContext: Bad _NET_WM_NAME and WM_NAME', (label, ctx)
+            assert provider.get_actual_window(child) is child, label
+            assert parent.reads == [], (label, parent.reads)
+
+
 def test_x11_wm_name_fallback_types_and_log_once():
     """No _NET_WM_NAME: WM_NAME of any text type is used, fallback logged once per window."""
     cases = [
@@ -382,6 +468,454 @@ def test_compound_text_jisx0201_katakana():
         assert _decode_compound_text(data) == expected, (data, _decode_compound_text(data))
 
 
+def compound_text_mixed_title(size):
+    """A crafted title of `size` bytes or more: several GR sets, UTF-8 and
+    extended segments, CSI, in an irregular order, one long Latin-1 run."""
+    units = [
+        b'\x1b-L\xbf\xe0 ', b'\x1b$)B\xc6\xfc\xcb\xdc ', b'\x1b%G' + 'Лxě日'.encode() + b'\x1b%@ ',
+        b'\x1b%/1\x80\x89utf-8\x02' + 'éa'.encode() + b' ', b'\x1b)I\xb1\xdf ', b'\x9b1]q\x9b] ',
+        b'\x1b-B\xb1\xf3 ', b'\x1b%/1\x80\x89nosuch-\x02\xe9 ',
+    ]
+    out, index, total = [], 0, 0
+    while total < size:
+        unit = units[(index * 3 + index // 4) % len(units)]
+        if index == 13:
+            unit += b'\x1b-A' + b'\xe9' * 300
+        out.append(unit)
+        total += len(unit)
+        index += 1
+    return b''.join(out)
+
+
+class compound_text_limit:
+    """Use another decode limit for a block (the sweep below needs small ones)."""
+    def __init__(self, limit):
+        self.limit = limit
+
+    def __enter__(self):
+        self.saved = wc_mod._COMPOUND_TEXT_MAX_BYTES
+        wc_mod._COMPOUND_TEXT_MAX_BYTES = self.limit
+
+    def __exit__(self, *exc):
+        wc_mod._COMPOUND_TEXT_MAX_BYTES = self.saved
+
+
+def test_compound_text_limit_holds_at_the_boundary():
+    """4095 and 4096 bytes decode in full; 4097 and far more decode as their
+    first 4096 bytes, with the same work done as for those 4096."""
+    limit = wc_mod._COMPOUND_TEXT_MAX_BYTES
+    assert limit == 4096, limit
+    head = compound_text_mixed_title(3000)
+    head = head + b'Plain tail text, ' * ((limit - len(head)) // 17 + 1)
+    tail = compound_text_mixed_title(300000)
+    calls = []
+    saved = (wc_mod._decode_compound_text_gr, wc_mod._decode_compound_text_segment)
+    def counted_gr(data, encoding):
+        calls.append(len(data))
+        return saved[0](data, encoding)
+    def counted_segment(data):
+        calls.append(len(data))
+        return saved[1](data)
+    wc_mod._decode_compound_text_gr, wc_mod._decode_compound_text_segment = counted_gr, counted_segment
+    try:
+        results = {}
+        work = {}
+        for size in (limit - 1, limit, limit + 1, limit + len(tail)):
+            data = (head[:limit] + tail)[:size]
+            calls.clear()
+            results[size] = _decode_compound_text(data)
+            work[size] = (len(calls), sum(calls))
+        with compound_text_limit(10 ** 7):
+            unbounded = {size: _decode_compound_text((head[:limit] + tail)[:size])
+                         for size in (limit - 1, limit)}
+    finally:
+        wc_mod._decode_compound_text_gr, wc_mod._decode_compound_text_segment = saved
+    assert all(type(text) is str for text in results.values()), results
+    assert results[limit - 1] == unbounded[limit - 1]
+    assert results[limit] == unbounded[limit]
+    assert results[limit + 1] == results[limit]
+    assert results[limit + len(tail)] == results[limit]
+    assert work[limit + 1] == work[limit] == work[limit + len(tail)], work
+    assert work[limit][1] <= limit, work
+
+
+def test_compound_text_cut_inside_a_sequence():
+    """A cut inside an escape, a segment header or name, a multi-byte
+    character or a UTF-8 segment drops the cut sequence or gives one U+FFFD."""
+    filler = b'\x1b-L' + b'\xbf' * 20 + b'x' * (wc_mod._COMPOUND_TEXT_MAX_BYTES - 23)
+    filler_text = _decode_compound_text(filler)
+    assert len(filler) == wc_mod._COMPOUND_TEXT_MAX_BYTES and filler_text == 'П' * 20 + 'x' * 4073
+    cases = [
+        # fragment, bytes of it before the cut, text the cut part gives
+        (b'\x1b$)B\xc6\xfc',                                 1,  ''),
+        (b'\x1b$)B\xc6\xfc',                                 3,  ''),
+        (b'\x1b%/1\x80\x8butf-8\x02\xc3\xa9',               3,  ''),       # escape itself
+        (b'\x1b%/1\x80\x8butf-8\x02\xc3\xa9',               5,  ''),       # length header
+        (b'\x1b%/1\x80\x8butf-8\x02\xc3\xa9',               9,  ''),       # name
+        (b'\x1b%/1\x80\x8butf-8\x02\xc3\xa9',               13, '�'), # inside 'é'
+        (b'\x1b$)B\xc6\xfc\xcb\xdc',                         7,  '日�'), # inside '本'
+        (b'\x1b%G' + 'Лx日'.encode() + b'\x1b%@',            7,  'Лx�'),
+        (b'\x1b%G' + 'Лx日'.encode() + b'\x1b%@',            10, 'Лx日'),   # inside ESC % @
+        (b'\x1b%G' + 'Лě12'.encode() + b'\x1b%@',            7,  'Лě'),     # ends in 0x9B, part of 'ě'
+        (b'\x1b%G' + 'Лě12'.encode() + b'\x1b%@',            8,  'Лě1'),    # a digit after that 0x9B
+        (b'\x1b%/1\x80\x8fiso8859-5\x02\x9b12\x1b-',          19, '\x9b12'), # segment data: 0x9B, digits
+        (b'\x1b%/1\x80\x8fiso8859-5\x02\x9b12\x1b-',          21, '\x9b12\x1b-'), # and ESC, kept as data
+        (b'\x9b1]probe',                                     2,  ''),
+        (b'\x1b)I\xb1\xb2',                                  2,  ''),
+    ]
+    for fragment, kept, expected in cases:
+        data = filler[:len(filler) - kept] + fragment + b'tail \x1b-A\xe9'
+        result = _decode_compound_text(data)
+        assert type(result) is str
+        assert result == filler_text[:len(filler_text) - kept] + expected, (fragment, kept, result[-12:])
+
+
+def test_compound_text_any_cut_is_a_prefix():
+    """Moved over every cut position of a crafted title, the bounded result
+    is the start of the full decoding plus at most one U+FFFD."""
+    data = compound_text_mixed_title(700)
+    with compound_text_limit(10 ** 7):
+        full = _decode_compound_text(data)
+    for limit in range(1, len(data)):
+        with compound_text_limit(limit):
+            cut = _decode_compound_text(data)
+        assert type(cut) is str, limit
+        kept = cut[:-1] if cut.endswith('�') and not full.startswith(cut) else cut
+        assert full.startswith(kept), (limit, cut[-10:], full[len(kept) - 10:len(kept) + 2])
+
+
+def compound_text_decoded_lcp(full, other):
+    """Length of the common start of two decodings."""
+    length = 0
+    for left, right in zip(full, other):
+        if left != right:
+            break
+        length += 1
+    return length
+
+
+def test_compound_text_cut_keeps_everything_before_it():
+    """At every cut position, the bounded result keeps all that the bytes
+    before the cut decode to (the full decoding of those bytes, up to where it
+    stops agreeing with the full input's decoding) and adds at most one
+    U+FFFD. Cuts fall inside UTF-8 segments whose text has 0x9B continuation
+    bytes followed by digits, and inside extended segments whose data holds
+    0x9B, ESC and bytes 0x30 to 0x3F."""
+    utf8_digits = (b'\x1b-L' + b'\xbf' * 10 + b'\x1b%G'
+                   + ('ě' + '20241213:' * 30 + 'Лě7').encode() + b'\x1b%@end')
+    segment_data = b'\x9b12;\x1b-L\x9b3]\xbf0?'
+    segment_controls = (b'ab' + b'\x1b%/1\x80' + bytes([0x80 | (10 + len(segment_data))])
+                        + b'iso8859-5\x02' + segment_data + b' \x9b1]z\x1b-L\xbf')
+    # Runs that look like a control sequence but are longer than any the
+    # parser accepts: text, at a cut as in the full value
+    long_runs = (b'Title \x1b-L\xbf ' * 3 + b'\x9b' + b'2024;' * 8 + b'\x80 more '
+                 + b'\x1b' + b' -' * 6 + b'\xe9 rest ' + b'\x9b1' + b' ' * 5 + b'] end')
+    titles = [compound_text_mixed_title(700), utf8_digits, segment_controls + utf8_digits, long_runs]
+    for data in titles:
+        with compound_text_limit(10 ** 7):
+            full = _decode_compound_text(data)
+        for limit in range(1, len(data)):
+            with compound_text_limit(limit):
+                cut = _decode_compound_text(data)
+            with compound_text_limit(10 ** 7):
+                before_cut = _decode_compound_text(data[:limit])
+            kept = cut[:-1] if cut.endswith('�') and not full.startswith(cut) else cut
+            assert full.startswith(kept), (limit, cut[-10:])
+            # An unfinished control sequence at the cut may be dropped: the
+            # bytes before the cut cannot tell whether its final byte follows
+            lost = compound_text_decoded_lcp(full, before_cut) - len(kept)
+            assert lost <= wc_mod._COMPOUND_TEXT_MAX_UNFINISHED, (limit, lost, cut[-10:])
+
+
+def test_compound_text_control_sequence_limits():
+    """Complete sequences at each limit are dropped and one past it are text,
+    in a full value and where the cut falls before the final byte."""
+    esc_max = wc_mod._COMPOUND_TEXT_ESC_MAX_INTERMEDIATES
+    csi_params = wc_mod._COMPOUND_TEXT_CSI_MAX_PARAMETERS
+    csi_inter = wc_mod._COMPOUND_TEXT_CSI_MAX_INTERMEDIATES
+    assert (esc_max, csi_params, csi_inter) == (3, 16, 3)
+    # sequence without its final byte, final byte, whether it is accepted
+    cases = [
+        (b'\x1b' + b' ' * esc_max,                         b'F', True),
+        (b'\x1b' + b' ' * (esc_max + 1),                   b'F', False),
+        (b'\x9b' + b'1;2' * 5 + b'3',                      b']', True),     # 16 parameter bytes
+        (b'\x9b' + b'1;2' * 5 + b'34',                     b']', False),    # 17
+        (b'\x9b1' + b' ' * csi_inter,                      b'@', True),
+        (b'\x9b1' + b' ' * (csi_inter + 1),                b'@', False),
+        (b'\x9b' + b'7' * csi_params + b'!' * csi_inter,   b'p', True),
+    ]
+    filler = b'\x1b-L' + b'\xbf' * 20 + b'x' * (wc_mod._COMPOUND_TEXT_MAX_BYTES - 23)
+    filler_text = _decode_compound_text(filler)
+    for body, final, accepted in cases:
+        as_text = body.decode('iso8859-5')
+        # full value
+        assert _decode_compound_text(b'\x1b-La' + body + final + b'b') == (
+            'ab' if accepted else 'a' + as_text + final.decode() + 'b'), body
+        # the cut falls between the body and its final byte
+        data = filler[:len(filler) - len(body)] + body + final + b'tail'
+        expected = filler_text[:len(filler_text) - len(body)] + ('' if accepted else as_text)
+        assert _decode_compound_text(data) == expected, (body, _decode_compound_text(data)[-30:])
+
+
+def test_compound_text_cut_inside_a_long_utf8_segment():
+    """A UTF-8 segment running past the limit keeps the text before the cut:
+    its 0x9B continuation bytes and digits are text, not a control sequence."""
+    body = 'ě' + '20241213:' * 600
+    data = b'\x1b-L' + b'\xbf' * 10 + b'\x1b%G' + body.encode() + b'\x1b%@'
+    result = _decode_compound_text(data)
+    kept_body_bytes = wc_mod._COMPOUND_TEXT_MAX_BYTES - 16
+    assert result == 'П' * 10 + body.encode()[:kept_body_bytes].decode('utf-8', 'replace')
+    assert len(result) > 4000
+
+
+def compound_text_segment(name, data):
+    """An extended segment ESC % / 1 with its two length bytes, the name, STX and the data."""
+    length = len(name) + 1 + len(data)
+    return b'\x1b%/1' + bytes([0x80 | (length >> 7), 0x80 | (length & 0x7f)]) + name + b'\x02' + data
+
+
+def compound_text_segment_codecs():
+    """Each distinct Python codec of the segment map, with the first name mapping to it."""
+    seen = {}
+    for name, codec in sorted(wc_mod._COMPOUND_TEXT_X_CHARSETS.items()):
+        seen.setdefault(codecs.lookup(codec).name, name)
+    return sorted(seen.items())
+
+
+def codec_registry_misses(work):
+    """Run work() with a codec search function registered, and return the
+    names it was asked for: the names Python's codec registry could not find
+    in its cache or with the search functions before it. A name the registry
+    finds is not passed on, so this sees a name only if nothing knows it."""
+    seen = []
+    recording = [True]
+
+    def search(name):
+        if recording[0]:
+            seen.append(name)
+        return None
+    codecs.register(search)
+    try:
+        work()
+    finally:
+        recording[0] = False
+        # codecs.unregister is new in Python 3.10; before it the search
+        # function stays registered, returning None for every name
+        if hasattr(codecs, 'unregister'):
+            codecs.unregister(search)
+    return seen
+
+
+def registry_spelling(name):
+    """A name as the codec registry hands it to search functions, loosely:
+    case folded, with hyphens and spaces as underscores."""
+    return name.lower().replace('-', '_').replace(' ', '_')
+
+
+def test_compound_text_segment_names_never_reach_the_codec_registry():
+    """A name from the window never reaches Python's codec registry: only the
+    fixed codec names of the map do, inside bytes.decode(). Names in the map
+    are X charset names the registry does not know (BIG5-0, MICROSOFT-CP1251,
+    TIS620-0), names outside it are new on every run, so the registry would
+    pass either on to the search function recording its misses. Punycode,
+    idna and utf-7 are registry names outside the map: ISO 8859-1."""
+    unlisted = f'probe-unlisted-{os.getpid()}-{time.monotonic_ns()}'
+    cases = [
+        (b'BIG5-0',             '中'.encode('big5'),            '中'),
+        (b'big5hkscs-0',        '中'.encode('big5hkscs'),       '中'),
+        (b'GB18030-0',          '中'.encode('gb18030'),         '中'),
+        (b'Microsoft-CP1251',   'Ж'.encode('cp1251'),           'Ж'),
+        (b'TIS620-0',           'ก'.encode('tis-620'),          'ก'),
+        (b'shift_jis',          '日本'.encode('shift_jis'),     '日本'),
+        (b'punycode',           b'bcher-kva',                   'bcher-kva'),
+        (b'idna',               b'xn--bcher-kva',               'xn--bcher-kva'),
+        (b'utf-7',              b'+BBsEMQ-',                    '+BBsEMQ-'),
+        (unlisted.encode(),     b'\xe9',                        'é'),
+        (unlisted.upper().encode() + b'.x', b'\xe9',            'é'),
+    ]
+    results = {}
+
+    def decode_all():
+        for name, data, expected in cases:
+            results[name] = _decode_compound_text(compound_text_segment(name, data))
+    misses = codec_registry_misses(decode_all)
+    for name, data, expected in cases:
+        assert results[name] == expected, (name, results[name])
+    client_names = {registry_spelling(name.decode()) for name, _, _ in cases}
+    assert not client_names & {registry_spelling(miss) for miss in misses}, misses
+    # The search function does see a name nothing knows, so the check above can fail
+    sentinel = unlisted + '-sentinel'
+
+    def look_up_sentinel():
+        try:
+            b'x'.decode(sentinel)      # (empty bytes decode without a lookup)
+        except LookupError:
+            pass
+    assert registry_spelling(sentinel) in {registry_spelling(miss) for miss in
+                                           codec_registry_misses(look_up_sentinel)}
+    assert not hasattr(wc_mod, 'codecs'), 'window_context imports codecs again'
+
+
+def compound_text_decoder_in_c(codec):
+    """How the codec's decoder is implemented in C, or None: a builtin
+    function or method (the multi-byte codecs, latin-1), or a Python function
+    whose only call is one builtin '*_decode' function of the codecs module
+    (charmap_decode for the single-byte tables, utf_16_decode and the like)."""
+    decode = codecs.lookup(codec).decode
+    if isinstance(decode, (types.BuiltinFunctionType, types.BuiltinMethodType)):
+        return 'builtin'
+    code = getattr(getattr(decode, '__func__', decode), '__code__', None)
+    if code is None:
+        return None
+    callees = [name for name in code.co_names if name.endswith('_decode')]
+    if (len(callees) == 1 and set(code.co_names) <= {'codecs', callees[0], 'decoding_table'}
+            and isinstance(getattr(codecs, callees[0], None), types.BuiltinFunctionType)):
+        return 'codecs.' + callees[0]
+    return None
+
+
+def test_compound_text_segment_codecs_decode_in_c():
+    """Every codec of the segment map decodes in C (pure-Python codecs such
+    as punycode are superlinear); punycode and idna fail the same check."""
+    slow = [(name, codec) for codec, name in compound_text_segment_codecs()
+            if compound_text_decoder_in_c(codec) is None]
+    assert slow == [], slow
+    assert compound_text_decoder_in_c('punycode') is None
+    assert compound_text_decoder_in_c('idna') is None
+
+
+def compound_text_worst_case_segments():
+    """Hostile segment data of the limit's size, one shape per codec family:
+    lead bytes with bad trails, truncated multi-byte runs, valid and invalid
+    bytes in turn, escape-dense input (ISO-2022, HZ, UTF-7), UTF-16 and
+    surrogate units, every byte value; each with one irregular element."""
+    def fill(units, size=4060):
+        out = bytearray()
+        index = 0
+        while len(out) < size:
+            out += units[(index * 5 + index // 3) % len(units)]
+            if index == 11:
+                out += b'\x00\xff\x1b'
+            index += 1
+        return bytes(out[:size])
+    leads = [bytes([lead, trail]) for lead in range(0x80, 0x100) for trail in (0x20, 0x7f, 0xff)]
+    return {
+        'leads-bad-trail':  fill(leads[::7]),
+        'truncated-runs':   fill([b'\x81', b'\x81\x30', b'\x81\x30\x81', b'\xe6\x97', b'\xf0\x9f\x98',
+                                  b'\xd8\x00', b'\x8f\xa1', b'a']),
+        'valid-invalid':    fill([b'\xa4\xa4', b'\xff', b'\xc3\xa9', b'\x80', b'\x82\xa0', b'\xfe\xfe\xfe', b'Q']),
+        'escape-dense':     fill([b'\x1b$B', b'\x1b(B', b'\x1b(J', b'\x1b$@', b'\x1b$(D', b'\x1b.A', b'\x1bN',
+                                  b'~{', b'~}', b'+AGE-', b'+']),
+        'utf16-surrogates': fill([b'\xd8\x00', b'\xdc\x00', b'\x00\xd8', b'\xff\xfe', b'\xfe\xff', b'\x00\x41',
+                                  b'\xd8\x3d\xde']),
+        'all-bytes':        fill([bytes(range(256))[start:start + 17] for start in range(0, 256, 17)]),
+    }
+
+
+def best_seconds(work, repeats=5):
+    best = None
+    for _ in range(repeats):
+        started = time.perf_counter()
+        work()
+        elapsed = time.perf_counter() - started
+        best = elapsed if best is None else min(best, elapsed)
+    return best
+
+
+def test_compound_text_segment_codecs_worst_case_cost():
+    """A worst-case segment at the limit decodes, for every codec of the map,
+    in no more time than a title of dense designations at the limit, the
+    shape that sets the per-title bound (measured here as the baseline, so
+    a loaded machine slows both)."""
+    designations = b''.join(
+        [b'\x1b-L\xbf', b'\x1b)I\xb1', b'\x1b$)B\xc6\xfc', b'\x1b-B', b'\x1b)Z', b'\x9b1]'][(index * 2 + index // 7) % 6]
+        for index in range(800))[:4096]
+    baseline = best_seconds(lambda: _decode_compound_text(designations))
+    shapes = compound_text_worst_case_segments()
+    slow = []
+    for codec, name in compound_text_segment_codecs():
+        for label, data in shapes.items():
+            title = compound_text_segment(name.encode(), data)
+            assert len(title) <= wc_mod._COMPOUND_TEXT_MAX_BYTES
+            spent = best_seconds(lambda: _decode_compound_text(title))
+            if spent > baseline:
+                slow.append((name, label, round(spent * 1000, 2), round(baseline * 1000, 2)))
+    assert slow == [], slow
+
+
+def compound_text_sample(codec):
+    """Text in the codec: the sample characters it can encode, twice, then
+    two invalid bytes and two more characters."""
+    chars = []
+    for char in 'Лě日本語中文한글カナЖжŁĘé€ab 12ﾊ°':
+        try:
+            char.encode(codec)
+            chars.append(char)
+        except UnicodeError:
+            pass
+    return ''.join(chars * 2).encode(codec) + b'\xff\x80' + 'ab'.encode(codec)
+
+
+def test_compound_text_segment_codecs_cut_property():
+    """For every codec of the map and every cut position of a title holding a
+    segment of it, the cut result is the start of the full decoding plus at
+    most one U+FFFD."""
+    failures = []
+    for codec, name in compound_text_segment_codecs():
+        data = b'Q\x1b-L\xbf' + compound_text_segment(name.encode(), compound_text_sample(codec)) + b'Z'
+        with compound_text_limit(10 ** 7):
+            full = _decode_compound_text(data)
+        for limit in range(1, len(data)):
+            with compound_text_limit(limit):
+                cut = _decode_compound_text(data)
+            kept = cut[:-1] if cut.endswith('�') and not full.startswith(cut) else cut
+            if not full.startswith(kept):
+                failures.append((name, limit, cut[-6:]))
+    assert failures == [], failures[:10]
+
+
+def test_x11_wm_class_cut_never_changes_the_class():
+    """WM_CLASS is split at its NUL bytes before decoding, so a cut instance
+    part leaves the class alone, and a long class part is cut as the class."""
+    long_instance = b'\x1b-L' + b'instance' * 600 + b'\x00\xbfClassName\x00'
+    ctx, _, _ = context_for([(NET_WM_NAME, UTF8_STRING, b'probe'),
+                             (WM_CLASS, COMPOUND_TEXT, long_instance)])
+    assert ctx['wm_class'] == '¿ClassName'
+    long_class = b'inst\x00\x1b-L' + b'\xbf' * 5000 + b'\x00'
+    ctx, _, _ = context_for([(NET_WM_NAME, UTF8_STRING, b'probe'),
+                             (WM_CLASS, COMPOUND_TEXT, long_class)])
+    assert ctx['wm_class'] == 'П' * (wc_mod._COMPOUND_TEXT_MAX_BYTES - 3)
+    # A NUL in an extended segment's data (UTF-16BE 'A' is 00 41) ends the
+    # instance part, by the raw split python-xlib uses for STRING: the
+    # instance is the segment cut before its data and the class is 'A'.
+    # Decoding first would give ('A', 'ProbeClass').
+    nul_in_segment = b'\x1b%/1\x80\x8bUTF-16BE\x02\x00A' + b'\x00ProbeClass\x00'
+    window = FakeWindow([(NET_WM_NAME, UTF8_STRING, b'probe'),
+                         (WM_CLASS, COMPOUND_TEXT, nul_in_segment)])
+    assert make_provider(window)._read_wm_class(window) == ('', 'A')
+    single = b'\x1b-L' + b'\xbf' * 5000
+    ctx, _, _ = context_for([(NET_WM_NAME, UTF8_STRING, b'probe'),
+                             (WM_CLASS, COMPOUND_TEXT, single)])
+    assert ctx['wm_class'] == 'П' * (wc_mod._COMPOUND_TEXT_MAX_BYTES - 3)
+
+
+def test_x11_compound_text_cut_is_logged_once_per_window():
+    """A cut title is logged with the property name, its size and the limit,
+    once per window, not on every query."""
+    title = b'\x1b-L' + b'\xbf' * 6000
+    window = FakeWindow([(NET_WM_NAME, COMPOUND_TEXT, title), CLASS_PROP])
+    provider = make_provider(window)
+    for extra in (0, 700, 41):
+        # the title grows between queries; still one line for this window
+        window.props[NET_WM_NAME] = FakeProperty(COMPOUND_TEXT, title + b'\xbf' * extra)
+        ctx = provider.get_window_context()
+        assert ctx['wm_name'] == 'П' * (wc_mod._COMPOUND_TEXT_MAX_BYTES - 3)
+    cut_lines = [line for line in LOG if 'compound text' in line]
+    assert len(cut_lines) == 1, LOG
+    assert '_NET_WM_NAME holds 6003 bytes' in cut_lines[0]
+    assert f'first {wc_mod._COMPOUND_TEXT_MAX_BYTES}' in cut_lines[0]
+
+
 def test_compound_text_gl_designations_are_dropped():
     """Designations into GL change nothing: GL stays ASCII, GR keeps its set."""
     cases = [
@@ -401,13 +935,19 @@ def test_compound_text_extended_segments():
         (b'\x1b%/1\x80\x8biso8859-14\x02\xa1x',                 '¡x'),
         # Length 13 covers two data bytes, decoded as ISO 8859-14
         (b'\x1b%/1\x80\x8diso8859-14\x02\xa1x\xa1',             'Ḃx¡'),
-        # A name Python does not know: the data reads as ISO 8859-1
-        (b'\x1b%/1\x80\x88big5-0\x02\xa1x',                     '¡x'),
-        # A codec that is not a text encoding, or rejects 'replace': ISO 8859-1
+        # A name not in the map: the data reads as ISO 8859-1
+        (b'\x1b%/1\x80\x8anosuch-0\x02\xa1x',                   '¡x'),
+        # An X charset name Python spells differently: BIG5-0 is Big5
+        (b'\x1b%/1\x80\x89BIG5-0\x02\xa4\xa4',                  '中'),
+        # A less common name in the map: KOI8-T
+        (b'\x1b%/1\x80\x88koi8-t\x02\xe1',                      'А'),
+        # Names of Python codecs outside the map (not text, or not in C): ISO 8859-1
         (b'\x1b%/1\x80\x88base64\x02\xa1x',                     '¡x'),
         (b'\x1b%/1\x80\x86idna\x02\xa1x',                       '¡x'),
-        # A name longer than the lookup bound is not looked up
-        (b'\x1b%/1\x80\xc3' + b'u' * 65 + b'\x02\xa1',             '¡'),
+        # A name not in the map, however long, or with other characters, is unknown
+        (b'\x1b%/1\x80\xa3' + b'u' * 33 + b'\x02\xa1',             '¡'),
+        (b'\x1b%/1\x80\x88utf 8\x02\xc3\xa9',                    'Ã©'),
+        (b'\x1b%/1\x80\x89utf-8\xff\x02\xc3\xa9',                'Ã©'),     # not ASCII
         # The segment's data is not parsed for escapes or CSI
         (b'\x1b%/1\x80\x8fiso8859-1\x02\x1b-L\x9b\xbf\xbf',       '\x1b-L\x9b¿¿'),
         # Two-byte length: (0x81 & 0x7f) << 7 | (0x80 & 0x7f) is 128
@@ -421,7 +961,7 @@ def test_compound_text_extended_segments():
         (b'ab\x1b%/1\x80',                                       'ab'),
         (b'ab\x1b%/1',                                           'ab'),
         # GR set in effect before the segment is kept after it
-        (b'\x1b-L\xbf\x1b%/1\x80\x87ascii\x02\xbf\xbf',          'П�П'),
+        (b'\x1b-L\xbf\x1b%/1\x80\x87utf-8\x02\xbf\xbf',          'П�П'),
     ]
     for data, expected in cases:
         assert _decode_compound_text(data) == expected, (data, _decode_compound_text(data))
@@ -1213,17 +1753,24 @@ def test_raising_provider_passes_keys_through_unmapped():
         assert kw == {'ctx': 'CX'}, kw
 
 
-def main():
-    tests = [
+def standalone_tests():
+    """Every test of this file, in the order the standalone runner runs them."""
+    return [
         test_x11_invalid_utf8_title_is_replaced_not_raised,
         test_x11_other_title_types_decode_to_str,
         test_x11_wm_class_tolerant_reading,
+        test_x11_wm_class_shapes_keep_their_meaning,
+        test_x11_wm_class_shapes_through_the_walk,
+        test_x11_wm_class_parts_start_in_the_initial_state,
         test_x11_wm_name_fallback_types_and_log_once,
         test_x11_log_once_memory_is_bounded,
         test_x11_read_errors_do_not_escape,
         test_x11_focus_proxy_walk_and_single_read,
         test_compound_text_unknown_gr_designations_reset_to_latin1,
         test_compound_text_jisx0201_katakana,
+        test_compound_text_limit_holds_at_the_boundary,
+        test_compound_text_cut_inside_a_sequence,
+        test_compound_text_any_cut_is_a_prefix,
         test_compound_text_gl_designations_are_dropped,
         test_compound_text_extended_segments,
         test_compound_text_decoder,
@@ -1249,7 +1796,29 @@ def main():
         test_hyprland_ipc_socket_locations_in_order,
         test_dispatch_failure_message_says_event_dropped,
         test_raising_provider_passes_keys_through_unmapped,
+        test_compound_text_cut_keeps_everything_before_it,
+        test_compound_text_control_sequence_limits,
+        test_compound_text_cut_inside_a_long_utf8_segment,
+        test_compound_text_segment_names_never_reach_the_codec_registry,
+        test_compound_text_segment_codecs_decode_in_c,
+        test_compound_text_segment_codecs_worst_case_cost,
+        test_compound_text_segment_codecs_cut_property,
+        test_x11_wm_class_cut_never_changes_the_class,
+        test_x11_compound_text_cut_is_logged_once_per_window,
+        test_standalone_runner_lists_every_test,
     ]
+
+
+def test_standalone_runner_lists_every_test():
+    """The standalone runner's list holds every test_* function of this file."""
+    listed = {test.__name__ for test in standalone_tests()}
+    defined = {name for name, value in globals().items()
+               if name.startswith('test_') and callable(value)}
+    assert defined == listed, (sorted(defined - listed), sorted(listed - defined))
+
+
+def main():
+    tests = standalone_tests()
     passed_cnt = 0
     for test in tests:
         setup_function(test)
