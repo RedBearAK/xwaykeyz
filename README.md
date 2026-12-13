@@ -283,6 +283,11 @@ multipurpose_modmap("default", {
 
 A held multipurpose key resolves to its modifier identity when another key is pressed while it is down, or when the `multipurpose` timeout expires; a quick lone press-release resolves as the tap identity.
 
+Two effects of this to expect:
+
+- Pointer use while the key is down (a click, a scroll, or moving the mouse or touchpad), or just before it is pressed, resolves it as its modifier identity. A click with Enter held is a Right Ctrl click, and a tap of Enter while the pointer is moving sends Right Ctrl, not Enter.
+- A modifier released while a multipurpose key is still undecided stays on the output until the key is decided (at most the `multipurpose` timeout), so the decided key goes out with the modifiers that were held when it was pressed.
+
 ### `keymap(name, mappings, when=None)`
 
 Maps input combos to output actions:

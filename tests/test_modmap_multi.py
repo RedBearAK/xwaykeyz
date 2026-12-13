@@ -30,6 +30,12 @@ def setup_function(module):
     reset_transform()
 
 
+def teardown_function(module):
+    # A multipurpose key must never leave a key held down on the output
+    held = sorted(Key(code).name for code in _out.held())
+    assert held == [], f"left held down on the output: {held}"
+
+
 async def test_weird_abc_to_ctrl_alt_del():
     multipurpose_modmap(
         "default",
