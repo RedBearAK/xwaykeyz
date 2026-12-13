@@ -1,9 +1,14 @@
 from evdev.ecodes import EV_KEY
 from evdev.events import InputEvent
+from lib import host_isolation
 from lib.xorg_mock import set_window
 
 from xwaykeyz.models.action import PRESS, RELEASE, REPEAT
 from xwaykeyz.transform import on_event
+
+# Tests read the window set with window(), never the display or the input
+# devices of the machine running them (also done by conftest.py under pytest)
+host_isolation.install()
 
 class MockKeyboard:
     name = "generic keyboard"

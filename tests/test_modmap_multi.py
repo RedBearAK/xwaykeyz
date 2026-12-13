@@ -1,5 +1,4 @@
 import asyncio
-import sys
 import warnings
 
 import pytest
@@ -17,9 +16,6 @@ logger.VERBOSE = True
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
-sys.modules["keyszer.xorg"] = __import__(
-    'lib.xorg_mock',
-    None, None, ["get_active_window_wm_class"])
 
 _out = None
 

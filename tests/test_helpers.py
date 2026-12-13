@@ -3,10 +3,6 @@ import warnings
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
-import sys
-
-sys.modules["keyszer.xorg"] = __import__('lib.xorg_mock',
-    None, None, ["get_active_window_wm_class"])
 from lib.api import *
 from lib.uinput_stub import UInputStub
 
