@@ -413,8 +413,9 @@ def test_x11_focus_proxy_walk_and_single_read():
     assert len(parent.reads) == 2, parent.reads
     # Title and class are asked for with a 256-unit (1 KiB) first request, not
     # python-xlib's default of 10 units (40 bytes), which costs a second round trip
-    assert parent.sizehints == [(NET_WM_NAME, 256), (WM_CLASS, 256)], parent.sizehints
-    assert proxy.sizehints == [(NET_WM_NAME, 256), (WM_CLASS, 256)], proxy.sizehints
+    assert parent.sizehints == [(WM_CLASS, 256), (NET_WM_NAME, 256)], parent.sizehints
+    # The proxy's class decides the step up; its title is never read
+    assert proxy.sizehints == [(WM_CLASS, 256)], proxy.sizehints
 
     nameless = FakeWindow([], parent=parent)
     parent.reads.clear()
