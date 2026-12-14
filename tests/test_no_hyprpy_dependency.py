@@ -39,7 +39,7 @@ def test_no_module_imports_hyprpy():
 def test_pyproject_does_not_declare_hyprpy():
     text = (REPO_DIR / 'pyproject.toml').read_text(encoding='utf-8')
     dependencies = text.split('\ndependencies = [', 1)[1].split('\n]', 1)[0]
-    names = [re.split(r'[\s<>=!~;\[]', entry, 1)[0].lower()
+    names = [re.split(r'[\s<>=!~;\[]', entry, maxsplit=1)[0].lower()
              for entry in re.findall(r'"([^"]+)"', dependencies)]
     # The list was found and read: the keymapper has dependencies of its own
     assert 'evdev' in names, names
