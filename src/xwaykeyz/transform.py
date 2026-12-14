@@ -3,6 +3,7 @@ import inspect
 
 from evdev import ecodes, InputEvent
 from dataclasses import dataclass
+from typing import Dict, List
 
 from . import pointer_monitor
 from .config_api import (
@@ -56,7 +57,7 @@ def boot_config():
 
 _active_keymaps = None
 _output = Output()
-_key_states: dict[Key, Keystate] = {}
+_key_states: Dict[Key, Keystate] = {}
 _sticky = {}
 
 
@@ -560,7 +561,7 @@ def dump_diagnostics():
 # ─── COMBO CONTEXT LOGGING ────────────────────────────────────────────────────────
 
 
-def log_combo_context(combo, ctx: KeyContext, keymap: Keymap, _active_keymaps: list[Keymap]):
+def log_combo_context(combo, ctx: KeyContext, keymap: Keymap, _active_keymaps: List[Keymap]):
     """Log context around usage of combo"""
     import textwrap
 
