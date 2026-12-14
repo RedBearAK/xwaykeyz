@@ -1218,10 +1218,11 @@ def on_mod_key(keystate: Keystate, ctx):
     # Another physical key with its identity is an ordinary modifier.
     if is_bind_holder(keystate) and not action.is_released:
         hold_output = True
-    # The same for a modifier kept off the output by a bind until a key
-    # needs it: its repeats would put it back with nothing to lift it
-    if (action.is_repeat and not keystate.exerted_on_output
-            and any(ks is keystate for ks in _after_bind)):
+    # A modifier's raw repeat goes out only when the modifier is on the
+    # output: one that is not (held off since a bind ended, consumed by a
+    # combo still held, suspended) would be marked pressed on the output by
+    # its repeat, with nothing to lift it again
+    if action.is_repeat and not keystate.exerted_on_output:
         hold_output = True
 
     if not hold_output:
