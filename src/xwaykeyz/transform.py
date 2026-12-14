@@ -1032,7 +1032,8 @@ def on_mod_key(keystate: Keystate, ctx):
             _output.send_key_action(outkey, Action.RELEASE)
             del _sticky[key]
             _sticky_holders.clear()
-            hold_output = not keystate.exerted_on_output
+            # Another key of the holder's identity may have lifted it already
+            hold_output = not (keystate.exerted_on_output and _output.is_mod_pressed(key))
         elif keystate.spent:
             # if we are being released (after spent) before we can be resumed
             # then our press (as far as output is concerned) should be silent

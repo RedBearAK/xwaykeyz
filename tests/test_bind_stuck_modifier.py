@@ -250,6 +250,28 @@ async def test_second_key_reaches_the_output(key_modmap, multi, steps, expected,
     assert problems == []
 
 
+# Enter held as Right Ctrl holds Cmd+Tab; a physical Right Ctrl pressed during
+# the bind is the user's own, and a plain combo (Cmd+Q => Alt+F4) puts it
+# back on the output after its key. Its release lifts Right Ctrl; the bind's
+# end at Enter's release then has no Right Ctrl on the output to lift. Main
+# ended the bind at the physical key's release instead.
+@pytest.mark.looptime
+@each_setting
+@pytest.mark.parametrize("steps", [
+    "+ENTER +K +LEFT +TAB rLEFT +RIGHT_CTRL rENTER rENTER +BTN_LEFT rRIGHT_CTRL +Q "
+    "-RIGHT_CTRL -BTN_LEFT -LEFT -TAB -K -ENTER -Q",
+    "+ENTER +TAB -TAB +RIGHT_CTRL w0.35 +Q -Q -RIGHT_CTRL +TAB -TAB -ENTER",
+], ids=["review_sequence", "plain_combo_then_releases"])
+async def test_bind_end_after_the_other_key_lifted_it(steps, setting):
+    multipurpose_modmap("default", {Key.ENTER: [Key.ENTER, Key.RIGHT_CTRL]})
+    timeouts(**SETTINGS[setting])
+    keymap("default", {**COMBOS, C("RC-Q"): C("Alt-F4")})
+    boot_config()
+    await play(steps + " w1.2")
+    presses, problems = modifiers_at_each_press()
+    assert problems == [], sent()
+
+
 # Random sequences of modifiers (with repeats), switcher keys and waits, with
 # the binds above and Enter as a multipurpose Enter or Right Ctrl. Only
 # invariants: once all is released and the timers have run, nothing is held
