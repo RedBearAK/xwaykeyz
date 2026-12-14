@@ -26,6 +26,68 @@ from .logger import error, debug, info
 NO_CONTEXT_WAS_ERROR = {"wm_class": "", "wm_name": "", "wndw_ctxt_error": True}
 
 
+class ContextQueryTimeout(Exception):
+    """
+    A provider got no answer in time, or is not asking while it backs off after
+    that. Raised out of get_window_context() for KeyContext to decide which
+    context the key uses. Not a DBusException, so the providers' handlers for a
+    stale interface (refresh it, ask again) do not run for it: asking again
+    after a deadline would double the wait.
+    """
+    def __init__(self, detail, backing_off=False):
+        super().__init__(detail)
+        self.detail         = detail
+        self.backing_off    = backing_off   # True when no call was made at all
+
+
+class DBusQueryMixin:
+    """
+    Gives a D-Bus provider dbus_call(), the one way its window context queries
+    reach D-Bus: each call gets a deadline instead of libdbus's default of 25 s
+    (the keyboard is not read while a query waits), and after a call that got
+    no answer the provider does not ask for DBUS_BACKOFF_SECONDS, so a hung
+    service costs one deadline per back-off period rather than one per key press.
+
+    Proxies for these calls are made with get_object(..., introspect=False):
+    with introspection, the first call on a new proxy first waits for the
+    Introspect reply, under libdbus's default of 25 s rather than the call's
+    timeout. The calls take no arguments or only strings, whose signature
+    dbus-python works out by itself.
+    """
+
+    # Seconds one D-Bus call may wait for its answer. A Toshy service answers from
+    # its stored state; the GNOME Shell extensions answer from the shell's main loop,
+    # which can be busy for a few frames during an animation. 250 ms leaves those
+    # fifteen 60 Hz frames, and is far below the second or more of fast typing that
+    # fills the kernel's per-client event buffer.
+    DBUS_TIMEOUT_SECONDS    = 0.25
+    # Seconds after a call that got no answer during which no call is made
+    DBUS_BACKOFF_SECONDS    = 1.0
+    # The error libdbus gives when no reply came within the timeout
+    DBUS_NO_REPLY           = 'org.freedesktop.DBus.Error.NoReply'
+
+    dbus_backoff_until      = 0.0                       # per instance once set
+    dbus_clock              = staticmethod(time.monotonic)
+
+    def dbus_call(self, method, *args):
+        """Call a dbus-python proxy method with the deadline; raise ContextQueryTimeout without an answer."""
+        method_name = getattr(method, '_method_name', None) or getattr(method, '__name__', '?')
+        if self.dbus_clock() < self.dbus_backoff_until:
+            raise ContextQueryTimeout(f"not asking D-Bus method '{method_name}' during the "
+                                        "back-off after a call without an answer", backing_off=True)
+        try:
+            return method(*args, timeout=self.DBUS_TIMEOUT_SECONDS)
+        except Exception as exc:
+            get_name = getattr(exc, 'get_dbus_name', None)
+            if not callable(get_name) or get_name() != self.DBUS_NO_REPLY:
+                raise
+            self.dbus_backoff_until = self.dbus_clock() + self.DBUS_BACKOFF_SECONDS
+            raise ContextQueryTimeout(
+                f"D-Bus method '{method_name}' got no answer within "
+                f"{self.DBUS_TIMEOUT_SECONDS * 1000:.0f} ms; not asked again for "
+                f"{self.DBUS_BACKOFF_SECONDS:.0f} s") from exc
+
+
 class WindowContextProviderInterface(abc.ABC):
     """Abstract base class for all window context provider classes."""
 
@@ -157,7 +219,7 @@ class Example_WindowContext(WindowContextProviderInterface):
         pass
 
 
-class Wl_Pantheon_WindowContext(WindowContextProviderInterface):
+class Wl_Pantheon_WindowContext(DBusQueryMixin, WindowContextProviderInterface):
     """
     Window context provider object for Wayland+Pantheon environments.
     This class interacts with Pantheon's Gala D-Bus interface to obtain
@@ -181,7 +243,7 @@ class Wl_Pantheon_WindowContext(WindowContextProviderInterface):
         while True:
             try:
                 self.proxy_gala_svc = self.session_bus.get_object(
-                    self.gala_dbus_obj, self.gala_dbus_path
+                    self.gala_dbus_obj, self.gala_dbus_path, introspect=False
                 )
                 self.iface_gala_svc = dbus.Interface(
                     self.proxy_gala_svc, 'org.pantheon.gala.DesktopIntegration'
@@ -211,7 +273,7 @@ class Wl_Pantheon_WindowContext(WindowContextProviderInterface):
         """
         try:
             # Use GetWindows method to find the focused window
-            windows = self.iface_gala_svc.GetWindows()
+            windows = self.dbus_call(self.iface_gala_svc.GetWindows)
             for window in windows:
                 window_id, properties = window
                 if properties.get('has-focus', False):
@@ -241,7 +303,7 @@ class Wl_Pantheon_WindowContext(WindowContextProviderInterface):
             error(f'Trying to refresh {self.dbus_svc_name} interface...')
             try:
                 self.proxy_gala_svc = self.session_bus.get_object(
-                    self.gala_dbus_obj, self.gala_dbus_path
+                    self.gala_dbus_obj, self.gala_dbus_path, introspect=False
                 )
                 self.iface_gala_svc = dbus.Interface(
                     self.proxy_gala_svc, 'org.pantheon.gala.DesktopIntegration'
@@ -255,7 +317,7 @@ class Wl_Pantheon_WindowContext(WindowContextProviderInterface):
         return {"wm_class": self.wm_class or self.app_id, "wm_name": self.title, "wndw_ctxt_error": False}
 
 
-class Wl_COSMIC_WindowContext(WindowContextProviderInterface):
+class Wl_COSMIC_WindowContext(DBusQueryMixin, WindowContextProviderInterface):
     """
     Window context provider object for Wayland+COSMIC environments.
     Nearly identical to the Wlroots context provider class, but talks
@@ -278,7 +340,7 @@ class Wl_COSMIC_WindowContext(WindowContextProviderInterface):
         while True:
             try:
                 self.proxy_toshy_svc = self.session_bus.get_object( self.toshy_dbus_obj,
-                                                                    self.toshy_dbus_path)
+                                                                    self.toshy_dbus_path, introspect=False)
                 self.iface_toshy_svc = dbus.Interface(  self.proxy_toshy_svc,
                                                         self.toshy_dbus_obj)
                 break
@@ -306,20 +368,20 @@ class Wl_COSMIC_WindowContext(WindowContextProviderInterface):
         """
         try:
             # Convert to native Python dict type from 'dbus.Dictionary()' type
-            window_info_dct     = dict(self.iface_toshy_svc.GetActiveWindow())
+            window_info_dct     = dict(self.dbus_call(self.iface_toshy_svc.GetActiveWindow))
         except self.DBusException as dbus_error:
             error(f'{self.dbus_svc_name} interface stale?:\n\t{dbus_error}')
             error(f'Trying to refresh {self.dbus_svc_name} interface...')
             try:
                 self.proxy_toshy_svc = self.session_bus.get_object( self.toshy_dbus_obj,
-                                                                    self.toshy_dbus_path)
+                                                                    self.toshy_dbus_path, introspect=False)
                 self.iface_toshy_svc = dbus.Interface(  self.proxy_toshy_svc,
                                                         self.toshy_dbus_obj)
             except self.DBusException as dbus_error:
                 error(f'Error refreshing {self.dbus_svc_name} interface.\n\t{dbus_error}')
             try:
                 # Convert to native Python dict type from 'dbus.Dictionary()' type
-                window_info_dct     = dict(self.iface_toshy_svc.GetActiveWindow())
+                window_info_dct     = dict(self.dbus_call(self.iface_toshy_svc.GetActiveWindow))
                 debug(f'{self.dbus_svc_name} interface restored!')
             except self.DBusException as dbus_error: 
                 debug(f'Error returned from {self.dbus_svc_name}:\n\t{dbus_error}')
@@ -336,7 +398,7 @@ class Wl_COSMIC_WindowContext(WindowContextProviderInterface):
         return {"wm_class": self.app_id, "wm_name": self.title, "wndw_ctxt_error": False}
 
 
-class Wl_Polo_WindowContext(WindowContextProviderInterface):
+class Wl_Polo_WindowContext(DBusQueryMixin, WindowContextProviderInterface):
     """
     Window context provider object for Wayland+Polo environments (MATE on Wayland).
     Nearly identical to the COSMIC context provider class, but talks to the 
@@ -364,7 +426,7 @@ class Wl_Polo_WindowContext(WindowContextProviderInterface):
         while True:
             try:
                 self.proxy_toshy_svc = self.session_bus.get_object( self.toshy_dbus_obj,
-                                                                    self.toshy_dbus_path)
+                                                                    self.toshy_dbus_path, introspect=False)
                 self.iface_toshy_svc = dbus.Interface(  self.proxy_toshy_svc,
                                                         self.toshy_dbus_obj)
                 break
@@ -396,20 +458,20 @@ class Wl_Polo_WindowContext(WindowContextProviderInterface):
         """
         try:
             # Convert to native Python dict type from 'dbus.Dictionary()' type
-            window_info_dct     = dict(self.iface_toshy_svc.GetActiveWindow())
+            window_info_dct     = dict(self.dbus_call(self.iface_toshy_svc.GetActiveWindow))
         except self.DBusException as dbus_error:
             error(f'{self.dbus_svc_name} interface stale?:\n\t{dbus_error}')
             error(f'Trying to refresh {self.dbus_svc_name} interface...')
             try:
                 self.proxy_toshy_svc = self.session_bus.get_object( self.toshy_dbus_obj,
-                                                                    self.toshy_dbus_path)
+                                                                    self.toshy_dbus_path, introspect=False)
                 self.iface_toshy_svc = dbus.Interface(  self.proxy_toshy_svc,
                                                         self.toshy_dbus_obj)
             except self.DBusException as dbus_error:
                 error(f'Error refreshing {self.dbus_svc_name} interface.\n\t{dbus_error}')
             try:
                 # Convert to native Python dict type from 'dbus.Dictionary()' type
-                window_info_dct     = dict(self.iface_toshy_svc.GetActiveWindow())
+                window_info_dct     = dict(self.dbus_call(self.iface_toshy_svc.GetActiveWindow))
                 debug(f'{self.dbus_svc_name} interface restored!')
             except self.DBusException as dbus_error: 
                 debug(f'Error returned from {self.dbus_svc_name}:\n\t{dbus_error}')
@@ -460,7 +522,7 @@ class Wl_Polo_WindowContext(WindowContextProviderInterface):
             self.problem_text       = None
 
 
-class Wl_Wlroots_WindowContext(WindowContextProviderInterface):
+class Wl_Wlroots_WindowContext(DBusQueryMixin, WindowContextProviderInterface):
     """Window context provider object for Wayland+Wlroots environments"""
 
     def __init__(self):
@@ -479,7 +541,7 @@ class Wl_Wlroots_WindowContext(WindowContextProviderInterface):
         while True:
             try:
                 self.proxy_toshy_svc = self.session_bus.get_object( self.toshy_dbus_obj,
-                                                                    self.toshy_dbus_path)
+                                                                    self.toshy_dbus_path, introspect=False)
                 self.iface_toshy_svc = dbus.Interface(  self.proxy_toshy_svc,
                                                         self.toshy_dbus_obj)
                 break
@@ -521,20 +583,20 @@ class Wl_Wlroots_WindowContext(WindowContextProviderInterface):
         """
         try:
             # Convert to native Python dict type from 'dbus.Dictionary()' type
-            window_info_dct     = dict(self.iface_toshy_svc.GetActiveWindow())
+            window_info_dct     = dict(self.dbus_call(self.iface_toshy_svc.GetActiveWindow))
         except self.DBusException as dbus_error:
             error(f'{self.dbus_svc_name} interface stale?:\n\t{dbus_error}')
             error(f'Trying to refresh {self.dbus_svc_name} interface...')
             try:
                 self.proxy_toshy_svc = self.session_bus.get_object( self.toshy_dbus_obj,
-                                                                    self.toshy_dbus_path)
+                                                                    self.toshy_dbus_path, introspect=False)
                 self.iface_toshy_svc = dbus.Interface(  self.proxy_toshy_svc,
                                                         self.toshy_dbus_obj)
             except self.DBusException as dbus_error:
                 error(f'Error refreshing {self.dbus_svc_name} interface.\n\t{dbus_error}')
             try:
                 # Convert to native Python dict type from 'dbus.Dictionary()' type
-                window_info_dct     = dict(self.iface_toshy_svc.GetActiveWindow())
+                window_info_dct     = dict(self.dbus_call(self.iface_toshy_svc.GetActiveWindow))
                 debug(f'{self.dbus_svc_name} interface restored!')
             except self.DBusException as dbus_error: 
                 debug(f'Error returned from {self.dbus_svc_name}:\n\t{dbus_error}')
@@ -843,7 +905,7 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
         return self.get_active_wdw_ctx_hypr_ipc()
 
 
-class Wl_KWin_WindowContext(WindowContextProviderInterface):
+class Wl_KWin_WindowContext(DBusQueryMixin, WindowContextProviderInterface):
     """Window context provider object for kwin_wayland environments, such
     as KDE Plasma, LXQt and other DEs that can use kwin_wayland."""
 
@@ -865,7 +927,7 @@ class Wl_KWin_WindowContext(WindowContextProviderInterface):
         while True:
             try:
                 self.proxy_toshy_svc = self.session_bus.get_object( self.toshy_dbus_obj,
-                                                                    self.toshy_dbus_path)
+                                                                    self.toshy_dbus_path, introspect=False)
                 self.iface_toshy_svc = dbus.Interface(self.proxy_toshy_svc,
                                                         self.toshy_dbus_obj)
                 break
@@ -891,20 +953,20 @@ class Wl_KWin_WindowContext(WindowContextProviderInterface):
         """
         try:
             # Convert to native Python dict type from 'dbus.Dictionary()' type
-            window_info_dct     = dict(self.iface_toshy_svc.GetActiveWindow())
+            window_info_dct     = dict(self.dbus_call(self.iface_toshy_svc.GetActiveWindow))
         except self.DBusException as dbus_error:
             error(f'Toshy KWIN D-Bus service interface stale?:\n\t{dbus_error}')
             error(f'Trying to refresh Toshy KWIN D-Bus service interface...')
             try:
                 self.proxy_toshy_svc = self.session_bus.get_object( self.toshy_dbus_obj,
-                                                                    self.toshy_dbus_path)
+                                                                    self.toshy_dbus_path, introspect=False)
                 self.iface_toshy_svc = dbus.Interface(  self.proxy_toshy_svc,
                                                         self.toshy_dbus_obj)
             except self.DBusException as dbus_error:
                 error(f'Error refreshing Toshy KWIN D-Bus service interface.\n\t{dbus_error}')
             try:
                 # Convert to native Python dict type from 'dbus.Dictionary()' type
-                window_info_dct     = dict(self.iface_toshy_svc.GetActiveWindow())
+                window_info_dct     = dict(self.dbus_call(self.iface_toshy_svc.GetActiveWindow))
                 debug(f'Toshy KWIN D-Bus service interface restored!')
             except self.DBusException as dbus_error: 
                 debug(f'Error returned from Toshy KWIN D-Bus service:\n\t{dbus_error}')
@@ -924,7 +986,7 @@ class Wl_KWin_WindowContext(WindowContextProviderInterface):
         return {"wm_class": self.wm_class, "wm_name": self.wm_name, "wndw_ctxt_error": False}
 
 
-class Wl_Cinnamon_WindowContext(WindowContextProviderInterface):
+class Wl_Cinnamon_WindowContext(DBusQueryMixin, WindowContextProviderInterface):
     """Window context provider object for Wayland+Cinnamon environments"""
 
     def __init__(self):
@@ -939,7 +1001,7 @@ class Wl_Cinnamon_WindowContext(WindowContextProviderInterface):
 
         while proxy_toshy_focused_wdw is None:
             try:
-                proxy_toshy_focused_wdw = session_bus.get_object("org.Cinnamon", path_toshy_focused_wdw)
+                proxy_toshy_focused_wdw = session_bus.get_object("org.Cinnamon", path_toshy_focused_wdw, introspect=False)
             except DBusException as dbus_err:
                 error(f"Problem getting D-Bus object: \n\t{dbus_err}")
                 time.sleep(3)
@@ -957,7 +1019,7 @@ class Wl_Cinnamon_WindowContext(WindowContextProviderInterface):
         This function gets the window context from the Toshy Cinnamon extension via D-Bus.
         """
         try:
-            window_info_dbus = self.iface_toshy_focused_wdw.GetFocusedWindowInfo()
+            window_info_dbus = self.dbus_call(self.iface_toshy_focused_wdw.GetFocusedWindowInfo)
             window_info_dict = json.loads(window_info_dbus)
 
             wm_class = window_info_dict.get('appClass', '')
@@ -970,7 +1032,7 @@ class Wl_Cinnamon_WindowContext(WindowContextProviderInterface):
         return {"wm_class": wm_class, "wm_name": wm_name, "wndw_ctxt_error": False}
 
 
-class Wl_GNOME_WindowContext(WindowContextProviderInterface):
+class Wl_GNOME_WindowContext(DBusQueryMixin, WindowContextProviderInterface):
     """Window context provider object for Wayland+GNOME environments"""
 
     def __init__(self):
@@ -982,22 +1044,22 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
 
         path_focused_wdw            = "/org/gnome/shell/extensions/FocusedWindow"
         obj_focused_wdw             = "org.gnome.shell.extensions.FocusedWindow"
-        proxy_focused_wdw           = session_bus.get_object("org.gnome.Shell", path_focused_wdw)
+        proxy_focused_wdw           = session_bus.get_object("org.gnome.Shell", path_focused_wdw, introspect=False)
         self.iface_focused_wdw      = dbus.Interface(proxy_focused_wdw, obj_focused_wdw)
 
         path_windowsext             = "/org/gnome/Shell/Extensions/WindowsExt"
         obj_windowsext              = "org.gnome.Shell.Extensions.WindowsExt"
-        proxy_windowsext            = session_bus.get_object("org.gnome.Shell", path_windowsext)
+        proxy_windowsext            = session_bus.get_object("org.gnome.Shell", path_windowsext, introspect=False)
         self.iface_windowsext       = dbus.Interface(proxy_windowsext,obj_windowsext)
 
         path_xremap                 = "/com/k0kubun/Xremap"
         obj_xremap                  = "com.k0kubun.Xremap"
-        proxy_xremap                = session_bus.get_object("org.gnome.Shell", path_xremap)
+        proxy_xremap                = session_bus.get_object("org.gnome.Shell", path_xremap, introspect=False)
         self.iface_xremap           = dbus.Interface(proxy_xremap, obj_xremap)
 
         # The shell's own 'OverviewActive' property: the overview takes the keyboard
         # without changing the focused window, so the extensions keep naming that window.
-        proxy_shell                 = session_bus.get_object("org.gnome.Shell", "/org/gnome/Shell")
+        proxy_shell                 = session_bus.get_object("org.gnome.Shell", "/org/gnome/Shell", introspect=False)
         self.iface_shell_props      = dbus.Interface(proxy_shell, "org.freedesktop.DBus.Properties")
         self.overview_err_logged    = False
 
@@ -1096,7 +1158,7 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
     def is_overview_active(self):
         """Read the shell's 'OverviewActive' property; a failed read counts as not active."""
         try:
-            overview_active = bool(self.iface_shell_props.Get("org.gnome.Shell", "OverviewActive"))
+            overview_active = bool(self.dbus_call(self.iface_shell_props.Get, "org.gnome.Shell", "OverviewActive"))
         except self.DBusException as dbus_err:
             # Shells without the property, or a shell restarting: one line until a read works again
             if not self.overview_err_logged:
@@ -1129,7 +1191,7 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         wm_name             = ''
         
         try:
-            focused_wdw_dbus    = self.iface_focused_wdw.Get()
+            focused_wdw_dbus    = self.dbus_call(self.iface_focused_wdw.Get)
             # print(f'{focused_wdw_dbus = }')
             focused_wdw_dct     = json.loads(focused_wdw_dbus)
             # print(f'{focused_wdw_dct = }')
@@ -1149,8 +1211,8 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         wm_class            = ''
         wm_name             = ''
 
-        wm_class            = str(self.iface_windowsext.FocusClass())
-        wm_name             = str(self.iface_windowsext.FocusTitle())
+        wm_class            = str(self.dbus_call(self.iface_windowsext.FocusClass))
+        wm_name             = str(self.dbus_call(self.iface_windowsext.FocusTitle))
 
         return {"wm_class": wm_class, "wm_name": wm_name, "wndw_ctxt_error": False}
 
@@ -1161,7 +1223,7 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         wm_class            = ''
         wm_name             = ''
 
-        active_window_dbus  = self.iface_xremap.ActiveWindow()
+        active_window_dbus  = self.dbus_call(self.iface_xremap.ActiveWindow)
         active_window_dct   = json.loads(active_window_dbus)
 
         # use get() with default value to avoid KeyError for 

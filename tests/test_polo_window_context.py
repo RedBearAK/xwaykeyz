@@ -45,7 +45,7 @@ class FakeInterface:
     def __init__(self):
         self.reply = {}
 
-    def GetActiveWindow(self):
+    def GetActiveWindow(self, timeout=None):
         return dict(self.reply)
 
 
