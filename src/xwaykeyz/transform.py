@@ -1034,6 +1034,14 @@ def on_mod_key(keystate: Keystate, ctx):
             _sticky_holders.clear()
             # Another key of the holder's identity may have lifted it already
             hold_output = not (keystate.exerted_on_output and _output.is_mod_pressed(key))
+            # Fence: the bind is over, so the output holds the holder's key
+            # only for another pressed key of that identity. With none, the
+            # holder's release lifts it, whatever put it there.
+            if hold_output and _output.is_mod_pressed(key) and not any(
+                    ks is not keystate and ks.key == key and ks.key_is_pressed
+                    and ks.exerted_on_output for ks in _key_states.values()):
+                debug(f"lift of {key} with the bind's end: no pressed key holds it")
+                hold_output = False
         elif keystate.spent:
             # if we are being released (after spent) before we can be resumed
             # then our press (as far as output is concerned) should be silent

@@ -176,4 +176,24 @@ async def test_output_before_bind(steps, expected, setting):
     assert not transform.is_suspended()
 
 
+
+# The fence at the bind's end: with the queue fix undone (the holder stays
+# queued and comes back on the output), the holder's release still lifts the
+# holder's key, since no pressed key holds it once the bind is over.
+@pytest.mark.looptime
+@each_setting
+async def test_fence_lifts_the_holder_key_left_on_the_output(setting, monkeypatch):
+    monkeypatch.setattr(transform._output.__class__, "withdraw_suspended_mod",
+                        lambda self, key: False)
+    configure(setting)
+    await play(DEAD_KEY + "+LEFT_ALT w1.1 +TAB -TAB w0.1 +TAB -TAB w0.2 -LEFT_ALT +D -D w1.2")
+    out = sent()
+    # Right Ctrl came back on the output during the switch (the defect the
+    # queue fix removes); the holder's release lifts it with the bind's Alt
+    assert out.endswith("+LEFT_ALT +TAB -TAB +RIGHT_CTRL -RIGHT_CTRL +TAB -TAB +RIGHT_CTRL"
+                        " -LEFT_ALT -RIGHT_CTRL +D -D")
+    assert transform._sticky == {}
+    assert transform._key_states == {}
+
+
 # End of File #
