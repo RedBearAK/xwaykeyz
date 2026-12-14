@@ -1180,13 +1180,24 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
 # Compound text is ISO 2022: GL is ASCII, GR starts as the ISO 8859-1 right
 # half and escape sequences designate other sets into GR. These are the GR
 # designations X libraries emit, mapped to the Python codec that decodes
-# ASCII plus that right half. Any other designation into GR (ESC ) F, ESC $ - F,
-# or a final byte not listed here) sets GR back to ISO 8859-1.
+# ASCII plus that right half. Any other designation into GR (ESC $ - F, or a
+# final byte not listed here) sets GR back to ISO 8859-1.
 _COMPOUND_TEXT_96_SETS = {
     b'A': 'iso8859-1',      b'B': 'iso8859-2',      b'C': 'iso8859-3',
     b'D': 'iso8859-4',      b'F': 'iso8859-7',      b'G': 'iso8859-6',
     b'H': 'iso8859-8',      b'L': 'iso8859-5',      b'M': 'iso8859-9',
     b'b': 'iso8859-15',
+}
+# JIS X 0201 katakana (ESC ) I) has no Python codec of its own: in GR, bytes
+# 0xA1 to 0xDF are the halfwidth katakana U+FF61 to U+FF9F, and the other bytes
+# above 0x7F are not in the set. Decoded through this table.
+_JISX0201_KATAKANA = 'jisx0201-katakana'
+_JISX0201_KATAKANA_TABLE = {
+    byte: chr(0xFF61 + byte - 0xA1) if 0xA1 <= byte <= 0xDF else '\ufffd'
+    for byte in range(0x80, 0x100)
+}
+_COMPOUND_TEXT_94_SETS = {
+    b'I': _JISX0201_KATAKANA,
 }
 _COMPOUND_TEXT_94N_SETS = {
     b'A': 'gb2312',         # GB 2312 in GR is EUC-CN
@@ -1194,60 +1205,182 @@ _COMPOUND_TEXT_94N_SETS = {
     b'C': 'euc_kr',         # KS C 5601 in GR
 }
 # The intermediate bytes of a designation into GR mapped to its table above;
-# ESC ) F (94 characters) and ESC $ - F (96^N) have no table
+# ESC $ - F (96^N) has no table
 _COMPOUND_TEXT_GR_SETS = {
+    b')':   _COMPOUND_TEXT_94_SETS,
     b'-':   _COMPOUND_TEXT_96_SETS,
     b'$)':  _COMPOUND_TEXT_94N_SETS,
 }
-# Any designation into GR: optional $, then ) or -, more intermediates, final byte
-_COMPOUND_TEXT_GR_DESIGNATION = re.compile(rb'\x1b\$?[)-][\x20-\x2f]*[\x30-\x7e]')
-# Longest extended segment encoding name looked up as a Python codec
-_COMPOUND_TEXT_MAX_SEGMENT_NAME = 64
-# An escape sequence (ESC, intermediate bytes, final byte) or a CSI direction sequence
-_COMPOUND_TEXT_CONTROL = re.compile(rb'\x1b[\x20-\x2f]*[\x30-\x7e]|\x9b[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]')
+# An escape sequence (ESC, intermediate bytes, final byte) or a CSI sequence
+# (CSI, parameter bytes, intermediate bytes, final byte). Compound text's own
+# sequences have at most two intermediates (ESC $ ( F, ESC % / F) and its CSI
+# direction sequences at most one parameter byte (CSI 1 ], CSI 2 ], CSI ]);
+# the bounds leave room for a third intermediate (ESC ( SP F, a DRCS set) and
+# for ECMA-48 parameter lists. A longer run is not a control sequence: its
+# bytes are text. The bounds also keep an unfinished sequence at the cut below
+# short (_COMPOUND_TEXT_MAX_UNFINISHED bytes at most).
+_COMPOUND_TEXT_ESC_MAX_INTERMEDIATES = 3
+_COMPOUND_TEXT_CSI_MAX_PARAMETERS = 16
+_COMPOUND_TEXT_CSI_MAX_INTERMEDIATES = 3
+_COMPOUND_TEXT_ESC_BODY = rb'\x1b[\x20-\x2f]{0,%d}' % _COMPOUND_TEXT_ESC_MAX_INTERMEDIATES
+_COMPOUND_TEXT_CSI_BODY = rb'\x9b[\x30-\x3f]{0,%d}[\x20-\x2f]{0,%d}' % (
+    _COMPOUND_TEXT_CSI_MAX_PARAMETERS, _COMPOUND_TEXT_CSI_MAX_INTERMEDIATES)
+# Any designation into GR: optional $, then ) or -, more intermediates, final
+# byte (matched only against whole sequences of _COMPOUND_TEXT_CONTROL below,
+# which bounds the intermediates as a whole)
+_COMPOUND_TEXT_GR_DESIGNATION = re.compile(
+    rb'\x1b\$?[)-][\x20-\x2f]{0,%d}[\x30-\x7e]' % (_COMPOUND_TEXT_ESC_MAX_INTERMEDIATES - 1))
+# An extended segment's encoding name is looked up in the map below only if it
+# is ASCII letters, digits and '-_.:' (as registered X charset names such as
+# 'ISO8859-15' or 'JISX0208.1983-0' are). Anything else is an unknown encoding.
+_COMPOUND_TEXT_SEGMENT_NAME = re.compile(rb'[A-Za-z0-9][A-Za-z0-9_.:-]*')
+# The complete list of encodings an extended segment may name (case folded),
+# mapped to their Python codec: the X charset registry names, and the Python
+# names of text codecs a title could name (Japanese, Chinese and Korean
+# multi-byte encodings, UTF-16 and UTF-32, Windows code pages, KOI8-T, the
+# ISO 8859 parts with a hyphen). Any other name is an unknown charset, its
+# data read as ISO 8859-1. A name from the window never reaches Python's codec
+# registry, which holds slow pure-Python codecs (punycode, idna) too; only the
+# fixed codec names of this map do, inside bytes.decode(). Every entry is
+# held by tests/test_window_context_decoding.py to a decoder implemented in C,
+# a worst-case decode of the limit well under the per-title bound, and the cut
+# property; an entry added here is checked by the same tests.
+_COMPOUND_TEXT_X_CHARSETS = {
+    **{f'iso8859-{part}': f'iso8859-{part}' for part in range(1, 17) if part != 12},
+    **{f'iso-8859-{part}': f'iso8859-{part}' for part in range(1, 17) if part != 12},
+    'koi8-r':           'koi8-r',
+    'koi8-u':           'koi8-u',
+    'koi8-t':           'koi8-t',
+    'big5-0':           'big5',
+    'big5':             'big5',
+    'big5hkscs-0':      'big5hkscs',
+    'big5hkscs':        'big5hkscs',
+    'gbk-0':            'gbk',
+    'gbk':              'gbk',
+    'gb18030-0':        'gb18030',
+    'gb18030':          'gb18030',
+    'gb2312':           'gb2312',
+    'tis620-0':         'tis-620',
+    'tis-620':          'tis-620',
+    'utf-8':            'utf-8',
+    'utf8':             'utf-8',
+    'utf-16':           'utf-16',
+    'utf-16be':         'utf-16-be',
+    'utf-16le':         'utf-16-le',
+    'utf-32':           'utf-32',
+    'utf-32be':         'utf-32-be',
+    'utf-32le':         'utf-32-le',
+    'shift_jis':        'shift_jis',
+    'shift-jis':        'shift_jis',
+    'sjis':             'shift_jis',
+    'cp932':            'cp932',
+    'euc-jp':           'euc_jp',
+    'euc_jp':           'euc_jp',
+    'iso-2022-jp':      'iso2022_jp',
+    'euc-kr':           'euc_kr',
+    'euc_kr':           'euc_kr',
+    'cp949':            'cp949',
+    'cp950':            'cp950',
+    **{f'microsoft-cp{page}': f'cp{page}' for page in range(1250, 1259)},
+    **{f'cp{page}': f'cp{page}' for page in range(1250, 1259)},
+    **{f'windows-{page}': f'cp{page}' for page in range(1250, 1259)},
+}
+_COMPOUND_TEXT_CONTROL = re.compile(
+    _COMPOUND_TEXT_ESC_BODY + rb'[\x30-\x7e]|' + _COMPOUND_TEXT_CSI_BODY + rb'[\x40-\x7e]')
+# Longest compound text value decoded, in bytes; the rest is dropped. The cost
+# is linear but high, Python work per escape sequence and per extended
+# segment: crafted values at this size measured at most about 5 ms per value
+# (dense designations; a worst-case segment of any encoding in the map above
+# under 1 ms), where 256 kB took up to 0.8 s. A query decodes up to three
+# values, the title and the two WM_CLASS parts, so about 15 ms at the worst.
+# Real titles are far shorter.
+_COMPOUND_TEXT_MAX_BYTES = 4096
+# A control sequence cut off by that limit before its final byte, at the end of
+# the last run of GR text: a proper prefix of a sequence the pattern above
+# accepts. Dropped, as the full value may complete it.
+_COMPOUND_TEXT_CUT_CONTROL = re.compile(
+    rb'(?:' + _COMPOUND_TEXT_ESC_BODY + rb'|' + _COMPOUND_TEXT_CSI_BODY + rb')\Z')
+# Most bytes such an unfinished sequence can hold
+_COMPOUND_TEXT_MAX_UNFINISHED = 1 + _COMPOUND_TEXT_CSI_MAX_PARAMETERS + _COMPOUND_TEXT_CSI_MAX_INTERMEDIATES
+
+
+def _compound_text_segment_codec(name: bytes):
+    """The Python codec for an extended segment's encoding name, or None."""
+    if not _COMPOUND_TEXT_SEGMENT_NAME.fullmatch(name):
+        return None
+    return _COMPOUND_TEXT_X_CHARSETS.get(name.decode('ascii').lower())
 
 
 def _decode_compound_text_segment(header_and_data: bytes):
     """
     Decode the part of an extended segment (ESC % / F M L ...) after its two
     length bytes: the encoding name, STX, then the data. The data is decoded
-    by the named encoding if Python has a text codec of that name, otherwise
+    by the named encoding if it is in _COMPOUND_TEXT_X_CHARSETS, otherwise
     as ISO 8859-1. Without an STX the segment is all header and gives ''.
     """
     stx = header_and_data.find(b'\x02')
     if stx < 0:
         return ''
-    name = header_and_data[:stx]
     segment_data = header_and_data[stx + 1:]
-    if 0 < len(name) <= _COMPOUND_TEXT_MAX_SEGMENT_NAME and name.isascii():
+    codec = _compound_text_segment_codec(header_and_data[:stx])
+    if codec:
         try:
-            return segment_data.decode(name.decode('ascii'), 'replace')
+            return segment_data.decode(codec, 'replace')
         except (LookupError, UnicodeError, ValueError):
             pass
     return segment_data.decode('iso8859-1')
 
 
+def _decode_compound_text_gr(data: bytes, gr_encoding):
+    """Decode bytes between control sequences with the set designated into GR."""
+    if gr_encoding == _JISX0201_KATAKANA:
+        return data.decode('iso8859-1').translate(_JISX0201_KATAKANA_TABLE)
+    return data.decode(gr_encoding, 'replace')
+
+
 def _decode_compound_text(data: bytes):
     """
     Best-effort COMPOUND_TEXT decoder that never raises. GR starts as ISO
-    8859-1; the ISO 8859 and EUC-style sets listed above are decoded when
-    designated into GR, and any other designation into GR sets it back to
-    ISO 8859-1. UTF-8 segments (ESC % G ... ESC % @) are decoded as UTF-8.
+    8859-1; the ISO 8859, EUC-style and JIS X 0201 katakana sets listed above
+    are decoded when designated into GR, and any other designation into GR
+    sets it back to ISO 8859-1. UTF-8 segments (ESC % G ... ESC % @) are decoded as UTF-8.
     Extended segments (ESC % / F M L name STX data) are cut to their declared
     length (or the end of the data), their header is dropped, and their data
-    is decoded by the named encoding if Python knows it, else as ISO 8859-1.
+    is decoded by the named encoding if it is known, else as ISO 8859-1.
     Designations into GL (ESC ( F, ESC $ ( F, ESC $ F) and all other escape
     and CSI sequences are dropped, so GL bytes always read as ASCII.
+    Only the first _COMPOUND_TEXT_MAX_BYTES bytes are decoded (see
+    _decode_compound_text_limited).
     """
+    return _decode_compound_text_limited(data)[0]
+
+
+def _decode_compound_text_limited(data: bytes):
+    """
+    _decode_compound_text, returning (text, cut): cut is True when the value
+    was longer than _COMPOUND_TEXT_MAX_BYTES and only that many bytes were
+    decoded. The cut is handled where the parser meets it: a UTF-8 or extended
+    segment cut in the middle decodes what it has (a character cut in two gives
+    at most one U+FFFD), and only where the parser is looking for a control
+    sequence, in the last run of GR text, is a control sequence cut before its
+    final byte dropped.
+    """
+    cut = len(data) > _COMPOUND_TEXT_MAX_BYTES
+    if cut:
+        data = data[:_COMPOUND_TEXT_MAX_BYTES]
     if b'\x1b' not in data and b'\x9b' not in data:
-        return data.decode('iso8859-1')
+        return data.decode('iso8859-1'), cut
     pieces          = []
     gr_encoding     = 'iso8859-1'
     pos             = 0
     while pos < len(data):
         match = _COMPOUND_TEXT_CONTROL.search(data, pos)
         end = match.start() if match else len(data)
-        pieces.append(data[pos:end].decode(gr_encoding, 'replace'))
+        if cut and not match:
+            cut_control = _COMPOUND_TEXT_CUT_CONTROL.search(data, pos)
+            if cut_control:
+                end = cut_control.start()
+        pieces.append(_decode_compound_text_gr(data[pos:end], gr_encoding))
         if not match:
             break
         pos = match.end()
@@ -1257,6 +1390,13 @@ def _decode_compound_text(data: bytes):
             utf8_end = data.find(b'\x1b%@', pos)
             if utf8_end < 0:
                 utf8_end = len(data)
+                if cut:
+                    # the end sequence itself cut off: ESC or ESC %
+                    if data.endswith(b'\x1b%'):
+                        utf8_end -= 2
+                    elif data.endswith(b'\x1b'):
+                        utf8_end -= 1
+                    utf8_end = max(utf8_end, pos)
             pieces.append(data[pos:utf8_end].decode('utf-8', 'replace'))
             pos = utf8_end + 3
         elif sequence[:3] == b'\x1b%/':
@@ -1271,7 +1411,7 @@ def _decode_compound_text(data: bytes):
         elif _COMPOUND_TEXT_GR_DESIGNATION.fullmatch(sequence):
             sets = _COMPOUND_TEXT_GR_SETS.get(sequence[1:-1], {})
             gr_encoding = sets.get(sequence[-1:], 'iso8859-1')
-    return ''.join(pieces)
+    return ''.join(pieces), cut
 
 
 def _parse_wm_class(text):
@@ -1358,7 +1498,7 @@ class Xorg_WindowContext(WindowContextProviderInterface):
                 if wm_name is None:
                     self._log_once_per_window(window,
                         'Xlib _NET_WM_NAME query returned NoneType, falling back to WM_NAME')
-                    wm_name = self._read_text_property(window, self.Xatom.WM_NAME)
+                    wm_name = self._read_text_property(window, self.Xatom.WM_NAME, 'WM_NAME')
                     if wm_name is None:
                         self._log_once_per_window(window,
                             'Xlib WM_NAME query returned no text, falling back to error string')
@@ -1402,8 +1542,9 @@ class Xorg_WindowContext(WindowContextProviderInterface):
 
         try:
             # use _NET_WM_NAME string instead of WM_NAME to bypass (COMPOUND_TEXT) encoding problems
-            wmname = self._read_text_property(window, self._display.get_atom("_NET_WM_NAME"))
-            wmclass = _parse_wm_class(self._read_text_property(window, self.Xatom.WM_CLASS))
+            wmname = self._read_text_property(window, self._display.get_atom("_NET_WM_NAME"),
+                                                '_NET_WM_NAME')
+            wmclass = self._read_wm_class(window)
 
             # workaround for Java app
             # https://github.com/JetBrains/jdk8u_jdk/blob/master/src/solaris/classes/sun/awt/X11/XFocusProxyWindow.java#L35
@@ -1418,10 +1559,10 @@ class Xorg_WindowContext(WindowContextProviderInterface):
 
         return window, wmname, wmclass
 
-    def _read_text_property(self, window, atom):
+    def _read_property_bytes(self, window, atom):
         """
-        Read a text property of any type and decode it to str, never raising on
-        the content. Returns None when the property is not set or not 8-bit.
+        Return (value, type atom) of an 8-bit property, the value as bytes (or
+        str if python-xlib already decoded it), or None when it is not set or not 8-bit.
         """
         prop = window.get_full_property(atom, self.X.AnyPropertyType,
                                         sizehint=self._TEXT_PROPERTY_SIZEHINT)
@@ -1429,24 +1570,94 @@ class Xorg_WindowContext(WindowContextProviderInterface):
             return None
         data = prop.value
         if isinstance(data, str):
-            return data
-        data = bytes(data)
-        prop_type = prop.property_type
+            return data, prop.property_type
+        return bytes(data), prop.property_type
+
+    def _decode_text(self, window, name, data, prop_type):
+        """Decode property bytes of any type to str, never raising on the content."""
         if prop_type == self._display.get_atom('UTF8_STRING'):
             return data.decode('utf-8', 'replace')
         if prop_type == self.Xatom.STRING:
             return data.decode('iso8859-1')
-        if prop_type == self._display.get_atom('COMPOUND_TEXT'):
-            return _decode_compound_text(data)
-        # Any other type (TEXT, an arbitrary atom): UTF-8 if it is valid UTF-8
-        try:
-            return data.decode('utf-8')
-        except UnicodeDecodeError:
-            return _decode_compound_text(data)
+        if prop_type != self._display.get_atom('COMPOUND_TEXT'):
+            # Any other type (TEXT, an arbitrary atom): UTF-8 if it is valid UTF-8
+            try:
+                return data.decode('utf-8')
+            except UnicodeDecodeError:
+                pass
+        text, cut = _decode_compound_text_limited(data)
+        if cut:
+            self._log_once_per_window(window,
+                f'{name} holds {len(data)} bytes of compound text; '
+                f'only the first {_COMPOUND_TEXT_MAX_BYTES} are decoded',
+                key=('compound text cut', name))
+        return text
 
-    def _log_once_per_window(self, window, message):
-        """Log a message the first time it applies to a window, not on every key press."""
-        note = (window.id, message)
+    def _read_text_property(self, window, atom, name):
+        """
+        Read a text property of any type and decode it to str, never raising on
+        the content. Returns None when the property is not set or not 8-bit.
+        """
+        prop = self._read_property_bytes(window, atom)
+        if prop is None:
+            return None
+        data, prop_type = prop
+        if isinstance(data, str):
+            return data
+        return self._decode_text(window, name, data, prop_type)
+
+    def _read_wm_class(self, window):
+        """
+        Return WM_CLASS as an (instance, class) pair, or None if it is not set
+        or holds no text. The two parts are split at their NUL bytes before
+        decoding (see below), so each is decoded and limited on its own and a
+        long instance part can never be taken for the class. A single string
+        without a separator is used as both instance and class.
+
+        None means what it meant when the whole value was decoded first and
+        then split (_parse_wm_class): the value is empty, or holds no NUL and
+        decodes to ''. A value with a NUL gives a pair, even of empty parts,
+        as its decoded text held the NUL. The walk in _find_actual_window
+        goes to the parent only for None (and no title). The control sequence
+        limits differ from main here: a value that is only an over-long
+        sequence decoded to '' on main (None) and is now kept as text (a pair).
+
+        Each part starts in the initial state: a GR designation does not carry
+        over a NUL, and for TEXT and other types each part is tested for valid
+        UTF-8 on its own.
+        """
+        prop = self._read_property_bytes(window, self.Xatom.WM_CLASS)
+        if prop is None:
+            return None
+        data, prop_type = prop
+        if isinstance(data, str):
+            return _parse_wm_class(data)
+        if not data:
+            return None
+        # Split the raw bytes, never the decoded text. ICCCM types WM_CLASS as
+        # STRING, and python-xlib reads it only as STRING and splits the raw
+        # value on NUL; the same rule is used here for the other types, which
+        # no reference defines. A NUL inside compound text segment data
+        # therefore ends the part.
+        first_nul = data.find(b'\0')
+        if first_nul < 0:
+            only = self._decode_text(window, 'WM_CLASS', data, prop_type)
+            if not only:
+                return None
+            return only, only
+        if first_nul == len(data) - 1:
+            only = self._decode_text(window, 'WM_CLASS', data[:first_nul], prop_type)
+            return only, only
+        second_nul = data.find(b'\0', first_nul + 1)
+        class_end = second_nul if second_nul >= 0 else len(data)
+        instance = self._decode_text(window, 'WM_CLASS instance', data[:first_nul], prop_type)
+        wm_class = self._decode_text(window, 'WM_CLASS class', data[first_nul + 1:class_end], prop_type)
+        return instance, wm_class
+
+    def _log_once_per_window(self, window, message, key=None):
+        """Log a message the first time it applies to a window, not on every key
+        press. With a key, messages that share it count as the same note."""
+        note = (window.id, message if key is None else key)
         if note in self._logged_window_notes:
             return
         if len(self._logged_window_notes) >= self._MAX_LOGGED_WINDOW_NOTES:
