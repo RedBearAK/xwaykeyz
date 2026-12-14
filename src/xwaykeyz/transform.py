@@ -1314,8 +1314,13 @@ def simple_sticky(combo: Combo, output_combo: Combo):
         key_in_output = any([inkey in mod.keys for mod in outmods])
         if not key_in_output:
             # we are replacing the input key with the bound outkey, so if
-            # the input key is exerted on the output we should lift it
-            _output.send_key_action(inkey, Action.RELEASE)
+            # the input key is exerted on the output we should lift it.
+            # A combo sent earlier in the same command list may have lifted
+            # it already and queued it to be pressed again at the list's
+            # end: it leaves that queue too, or it comes back on the output
+            # with nothing left to release it.
+            if not _output.withdraw_suspended_mod(inkey) or _output.is_mod_pressed(inkey):
+                _output.send_key_action(inkey, Action.RELEASE)
             # its release later will still need to result in us lifting
             # the sticky out key from output, but that is currently handled
             # by `_sticky` in `on_mod_key`
