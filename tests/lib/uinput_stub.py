@@ -17,5 +17,17 @@ class UInputStub:
     def keys(self):
         return [(x[2], x[1]) for x in self.queue if x[0] == EV_KEY]
 
+    def held(self):
+        """Keys whose last event on this device was a press: still down."""
+        down = set()
+        for event_type, code, value in self.queue:
+            if event_type != EV_KEY:
+                continue
+            if value == 0:
+                down.discard(code)
+            else:
+                down.add(code)
+        return down
+
     def close(self):
         pass  # NOP
