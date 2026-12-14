@@ -8,9 +8,6 @@ fail if either comes back:
 - no module under src/xwaykeyz has an 'import hyprpy' or 'from hyprpy ...'
   statement, at any depth (a lazy import inside a function counts);
 - the dependencies list in pyproject.toml has no 'hyprpy' entry.
-
-The 'hyprpy_no_window' context value is a string user configs may match and
-is not an import, so it is not affected.
 """
 import ast
 import pathlib

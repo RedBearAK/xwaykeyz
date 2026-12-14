@@ -734,7 +734,7 @@ def test_hyprland_ipc_no_window_answers():
     for reply in (b'{}', b'{"title": "only a title"}', b'  {}\n'):
         with hyprland_env():
             ctx = hyprland_provider(FakeSocket([reply])).get_window_context()
-        assert ctx == {'wm_class': 'hyprpy_no_window', 'wm_name': 'hyprpy_no_window',
+        assert ctx == {'wm_class': 'hypr_no_window', 'wm_name': 'hypr_no_window',
                        'wndw_ctxt_error': False}, (reply, ctx)
 
 

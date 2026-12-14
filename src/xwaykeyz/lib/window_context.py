@@ -649,9 +649,8 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
     # at this limit took a few milliseconds at most against a stand-in server,
     # where the earlier 4 MiB bound allowed tens of milliseconds per key press.
     _MAX_IPC_REPLY_BYTES = 256 * 1024
-    # Answer while Hyprland reports no focused window ('{}'). The name is the
-    # one the earlier hyprpy-based query returned, kept for configs that match it.
-    _NO_WINDOW = {"wm_class": "hyprpy_no_window", "wm_name": "hyprpy_no_window", "wndw_ctxt_error": False}
+    # Answer while Hyprland reports no focused window ('{}')
+    _NO_WINDOW = {"wm_class": "hypr_no_window", "wm_name": "hypr_no_window", "wndw_ctxt_error": False}
 
     def __init__(self):
         self.first_run      = True
