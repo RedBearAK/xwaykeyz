@@ -6,10 +6,6 @@ import warnings
 
 warnings.filterwarnings("ignore", category=DeprecationWarning) 
 
-import sys
-
-sys.modules["keyszer.xorg"] = __import__('lib.xorg_mock',
-    None, None, ["get_active_window_wm_class"])
 import asyncio
 import re
 
@@ -43,6 +39,13 @@ def setup_function(module):
     setup_uinput(_out)
     reset_configuration()
     reset_transform()
+
+
+def teardown_function(module):
+    # A multipurpose key must never leave a key held down on the output
+    held = sorted(Key(code).name for code in _out.held())
+    assert held == [], f"left held down on the output: {held}"
+
 
 # OLD API
 async def test_weird_salute_firefox():

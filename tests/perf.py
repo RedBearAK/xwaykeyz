@@ -1,13 +1,16 @@
+import os
 import sys
 
-sys.path.append("..")
-sys.modules["keyszer.xorg"] = __import__('lib.xorg_mock',
-    None, None, ["get_active_window_wm_class"])
+# This tree's src and the tests' lib, wherever perf.py is run from
+_TESTS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(_TESTS), 'src'))
+sys.path.insert(0, _TESTS)
 
 import time
 
 from evdev import InputEvent
 from evdev.ecodes import EV_KEY, EV_REL
+from lib import host_isolation
 from lib.xorg_mock import set_window
 
 from xwaykeyz import transform
@@ -18,6 +21,9 @@ from xwaykeyz.models.key import Key
 # from lib.uinput_stub import UInputStub
 from xwaykeyz.output import setup_uinput
 from xwaykeyz.transform import boot_config, on_event, reset_transform
+
+# The window set with set_window(), never the display or input devices of this machine
+host_isolation.install()
 
 CONFIG_HEADER = b"""
 import re
