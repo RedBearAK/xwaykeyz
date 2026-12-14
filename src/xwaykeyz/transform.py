@@ -1034,6 +1034,14 @@ def on_mod_key(keystate: Keystate, ctx):
             _sticky_holders.clear()
             # Another key of the holder's identity may have lifted it already
             hold_output = not (keystate.exerted_on_output and _output.is_mod_pressed(key))
+            # Fence: the bind is over, so the output holds the holder's key
+            # only for another pressed key of that identity. With none, the
+            # holder's release lifts it, whatever put it there.
+            if hold_output and _output.is_mod_pressed(key) and not any(
+                    ks is not keystate and ks.key == key and ks.key_is_pressed
+                    and ks.exerted_on_output for ks in _key_states.values()):
+                debug(f"lift of {key} with the bind's end: no pressed key holds it")
+                hold_output = False
         elif keystate.spent:
             # if we are being released (after spent) before we can be resumed
             # then our press (as far as output is concerned) should be silent
@@ -1314,8 +1322,13 @@ def simple_sticky(combo: Combo, output_combo: Combo):
         key_in_output = any([inkey in mod.keys for mod in outmods])
         if not key_in_output:
             # we are replacing the input key with the bound outkey, so if
-            # the input key is exerted on the output we should lift it
-            _output.send_key_action(inkey, Action.RELEASE)
+            # the input key is exerted on the output we should lift it.
+            # A combo sent earlier in the same command list may have lifted
+            # it already and queued it to be pressed again at the list's
+            # end: it leaves that queue too, or it comes back on the output
+            # with nothing left to release it.
+            if not _output.withdraw_suspended_mod(inkey) or _output.is_mod_pressed(inkey):
+                _output.send_key_action(inkey, Action.RELEASE)
             # its release later will still need to result in us lifting
             # the sticky out key from output, but that is currently handled
             # by `_sticky` in `on_mod_key`
