@@ -6,14 +6,12 @@ except ModuleNotFoundError:
     dbus = None
 import re
 import json
+import errno
 import time
 import i3ipc
-import shutil
 import socket
-import subprocess
 
 from random import randint
-from subprocess import PIPE
 from i3ipc import Con
 
 # Removing the typing import to avoid trouble with Python 3.15+
@@ -611,18 +609,61 @@ class Wl_sway_WindowContext(WindowContextProviderInterface):
         return self.get_active_wdw_ctx_sway_ipc()
 
 
+class _HyprlandNotAnswering(Exception):
+    """A Hyprland command socket exists but takes no connection, or no reply, in time."""
+    def __init__(self, detail):
+        super().__init__(detail)
+        self.detail = detail
+
+
 class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
-    """Window context provider object for Wayland+Hyprland environments"""
+    """
+    Window context provider object for Wayland+Hyprland environments.
+
+    Asks Hyprland's command socket for the active window, the way hyprctl
+    does, with a new connection for each query (Hyprland closes it after one
+    reply). Nothing is opened at start-up, so the keymapper starts even when
+    the socket is not there yet, and finds it once it appears. The reply is
+    untrusted bytes: decoded leniently, and anything that is not a JSON
+    object of a sane size is an error, never a guess that no window has focus.
+    Values from outside (paths built from the environment, OS errors, the
+    reply) reach log lines only through ascii().
+    """
+
+    # Hyprland before 0.40 kept its sockets here; newer ones use $XDG_RUNTIME_DIR/hypr
+    _LEGACY_SOCKET_BASE = '/tmp/hypr'
+    # Seconds a whole query (connect, send, read) may take. A healthy query takes
+    # about 0.3 ms against a stand-in server; Hyprland answers from its event loop
+    # between frames, so 200 ms leaves a busy compositor a dozen 60 Hz frames.
+    _IPC_TIMEOUT_SECONDS = 0.2
+    # Seconds after Hyprland did not answer (a query timed out, or its socket
+    # refused the connection or had a full connection queue) during which the
+    # provider answers with the error context at once, without touching the
+    # socket. A hung compositor then costs one timeout per back-off period, not
+    # one per key press. (A missing socket file costs about 60 microseconds per
+    # query and needs no back-off.)
+    _IPC_BACKOFF_SECONDS = 3.0
+    # Longest reply used, in bytes; a longer one is unusable, like one that is
+    # not JSON. A native Wayland title fits in one wire message of a few
+    # kilobytes; only XWayland clients can set longer ones. A query with a reply
+    # at this limit took a few milliseconds at most against a stand-in server,
+    # where the earlier 4 MiB bound allowed tens of milliseconds per key press.
+    _MAX_IPC_REPLY_BYTES = 256 * 1024
+    # Answer while Hyprland reports no focused window ('{}'). The name is the
+    # one the earlier hyprpy-based query returned, kept for configs that match it.
+    _NO_WINDOW = {"wm_class": "hyprpy_no_window", "wm_name": "hyprpy_no_window", "wndw_ctxt_error": False}
 
     def __init__(self):
-        from hyprpy import Hyprland
-        self.hypr_inst      = Hyprland()
-
         self.first_run      = True
         self.sock           = None
-        self.hyprctl_cmd    = shutil.which('hyprctl')
         self.wm_class       = None
         self.wm_name        = None
+        # Kind of the problem last logged, None while queries work
+        self.problem_kind   = None
+        # time.monotonic() before which no query is tried after a timeout
+        self.backoff_until  = 0.0
+        # Monotonic time by which the query in progress must be done
+        self.query_deadline = 0.0
 
     @classmethod
     def get_supported_environments(cls):
@@ -632,122 +673,174 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
             ('wayland', 'hypr')
         ]
 
-    def get_active_wdw_ctx_hyprpy(self):
-        try:
-            window_info         = self.hypr_inst.get_active_window()
-            debug(f"CTX_HYPR: Using 'hyprpy' for window context.", ctx='CX')
-            self.wm_class       = window_info.wm_class
-            self.wm_name        = window_info.title
-            return {"wm_class": self.wm_class, "wm_name": self.wm_name, "wndw_ctxt_error": False}
-        except Exception as e:
-            if "validation errors for WindowData" in str(e):
-                debug('No active window found or incomplete window data.')
-                return  {"wm_class": "hyprpy_no_window", "wm_name": "hyprpy_no_window", "wndw_ctxt_error": False}
-            else:
-                error(f"ERROR: Problem getting active window context using 'hyprpy'.\n\t{e}")
-                return self.get_active_wdw_ctx_hypr_ipc()
+    def _back_off(self, detail):
+        """Hyprland is not answering: answer with the error context, without trying the socket, for a while."""
+        self.backoff_until = time.monotonic() + self._IPC_BACKOFF_SECONDS
+        return self._report_problem('not answering',
+            f'{detail}; trying again every {self._IPC_BACKOFF_SECONDS:.0f} s until it answers.')
 
-    def _open_socket(self):
-        """Utility function to open Hyprland IPC socket"""
-        try:
-            HIS = os.environ['HYPRLAND_INSTANCE_SIGNATURE']
-        except KeyError as key_err:
-            raise EnvironmentError('HYPRLAND_INSTANCE_SIGNATURE is not set. KeyError resulted.')
-        if HIS is None:
-            raise EnvironmentError('HYPRLAND_INSTANCE_SIGNATURE is not set.')
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(f"/tmp/hypr/{HIS}/.socket.sock")
+    def _report_problem(self, kind, detail):
+        """Log a problem when its kind differs from the last one logged, not on every query."""
+        if kind != self.problem_kind:
+            error(f'CTX_HYPR: No window context from Hyprland, keys pass through unmapped '
+                    f'until this is resolved.\n\t{detail}')
+            # Recorded only once the line is out: a log call that raised is tried again
+            self.problem_kind = kind
+        return NO_CONTEXT_WAS_ERROR
 
-    # Bound on the reply read from the IPC socket (a window title can be very long)
-    _MAX_IPC_REPLY_BYTES = 4 * 1024 * 1024
+    def _set_remaining_timeout(self, sock):
+        """Give the socket what is left of the query's time; raise socket.timeout when none is."""
+        remaining = self.query_deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout('the query ran out of time')
+        sock.settimeout(remaining)
+
+    def _socket_paths(self, signature):
+        """
+        Command socket paths to try, in order: the runtime folder Hyprland 0.40
+        and newer use (hyprctl's own default when XDG_RUNTIME_DIR is unset),
+        then the old '/tmp/hypr' folder.
+        """
+        runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+        return [
+            os.path.join(runtime_dir, 'hypr', signature, '.socket.sock'),
+            os.path.join(self._LEGACY_SOCKET_BASE, signature, '.socket.sock'),
+        ]
+
+    def _open_socket(self, signature):
+        """
+        Return a new socket connected to the first command socket path that
+        accepts, and that path. Raises _HyprlandNotAnswering when a socket
+        file exists but refuses the connection, has a full connection queue
+        or does not connect in time (and none accepts); OSError naming every
+        path tried otherwise ('found' only when no socket file exists at all).
+        """
+        missing = []
+        failures = []
+        not_answering = None
+        limit_ms = f'{self._IPC_TIMEOUT_SECONDS * 1000:.0f} ms'
+        for path in self._socket_paths(signature):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self._set_remaining_timeout(sock)
+                sock.connect(path)
+                return sock, path
+            except socket.timeout:
+                sock.close()
+                raise _HyprlandNotAnswering(
+                    f'Hyprland is not answering on {path!a} (no connection within {limit_ms})')
+            except OSError as conn_err:
+                sock.close()
+                if conn_err.errno in (errno.ENOENT, errno.ENOTDIR):
+                    missing.append(path)
+                elif conn_err.errno in (errno.ECONNREFUSED, errno.EAGAIN, errno.EWOULDBLOCK):
+                    if not_answering is None:
+                        cause = ('connection refused' if conn_err.errno == errno.ECONNREFUSED
+                                 else 'its connection queue is full')
+                        not_answering = f'Hyprland is not answering on {path!a} ({cause})'
+                else:
+                    failures.append(f'{path!a} ({(conn_err.strerror or str(conn_err))!a})')
+        if not_answering:
+            raise _HyprlandNotAnswering(not_answering)
+        if failures:
+            failures += [f'{path!a} (no such file)' for path in missing]
+            raise OSError('No Hyprland command socket accepted a connection, tried: ' + ', '.join(failures))
+        raise OSError('No Hyprland command socket found, looked for: '
+                      + ', '.join(f'{path!a}' for path in missing))
 
     def _recv_ipc_reply(self):
         """
         Read the whole reply, not just the first 1024 bytes, which could end
-        inside a title or inside a multi-byte character. Hyprland closes the
-        connection after replying, so read until EOF; but stop as soon as the
-        data so far is a complete JSON document, so a server that keeps the
-        connection open cannot block the query once the reply is in.
+        inside a title or inside a multi-byte character: read until the end
+        of the stream, as hyprctl does. Hyprland closes the connection once
+        the reply is written (0.40 to current releases); a server that keeps
+        it open runs into the query's deadline. Reads at most one byte more
+        than _MAX_IPC_REPLY_BYTES, so a longer reply is known by its length.
         """
         chunks = []
         size = 0
-        while size < self._MAX_IPC_REPLY_BYTES:
-            chunk = self.sock.recv(min(65536, self._MAX_IPC_REPLY_BYTES - size))
+        while size <= self._MAX_IPC_REPLY_BYTES:
+            self._set_remaining_timeout(self.sock)
+            chunk = self.sock.recv(min(65536, self._MAX_IPC_REPLY_BYTES + 1 - size))
             if not chunk:
                 break
             chunks.append(chunk)
             size += len(chunk)
-            if chunk.rstrip().endswith(b'}'):
-                try:
-                    json.loads(b''.join(chunks).decode('utf-8', 'replace'))
-                    break
-                except ValueError:
-                    pass    # incomplete so far, keep reading
         return b''.join(chunks)
 
     def get_active_wdw_ctx_hypr_ipc(self):
-        """Get Hyprland window context using IPC socket (faster than shell commands)."""
-        try:
-            if self.first_run or self.sock is None:
-                try:
-                    self._open_socket()
-                    debug(f'CTX_HYPR: Using IPC socket for window context.', ctx='CX')
-                except (socket.error, OSError, EnvironmentError) as conn_err:
-                    error(f'ERROR: Problem opening Hyprland IPC socket.\n\t{conn_err}')
-                    return self.get_active_wdw_ctx_hypr_shell() # Fallback to shell method
-                self.first_run = False
+        """Get Hyprland window context using the IPC command socket."""
+        signature = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+        if not signature:
+            # Never pick an instance folder by guessing: it could be another
+            # session's or an old one, which would give wrong window info.
+            return self._report_problem('signature',
+                "'HYPRLAND_INSTANCE_SIGNATURE' is not set in the keymapper's environment.")
+        if time.monotonic() < self.backoff_until:
+            return NO_CONTEXT_WAS_ERROR     # logged when the back-off started
 
-            command = "-j activewindow"  # Replace with the actual command
-            self.sock.sendall(command.encode("utf-8"))
+        self.query_deadline = time.monotonic() + self._IPC_TIMEOUT_SECONDS
+        try:
+            self.sock, path = self._open_socket(signature)
+        except _HyprlandNotAnswering as not_answering:
+            return self._back_off(not_answering.detail)
+        except OSError as conn_err:
+            # The message is built by _open_socket with ascii() paths, or an OS error
+            return self._report_problem('socket', f'{conn_err}' if conn_err.errno is None
+                                        else f'{conn_err!a}')
+
+        try:
+            # Flags go before the slash, as hyprctl sends them
+            self._set_remaining_timeout(self.sock)
+            self.sock.sendall(b'j/activewindow')
             response: bytes     = self._recv_ipc_reply()
-            wdw_info_str        = response.decode('utf-8', 'replace')
+        except socket.timeout:
+            return self._back_off(f'Hyprland IPC socket {path!a} did not answer in time '
+                                  f'(limit {self._IPC_TIMEOUT_SECONDS * 1000:.0f} ms)')
+        except OSError as ctx_err:
+            return self._report_problem('transfer',
+                f'Hyprland IPC socket {path!a} failed during the query: {ctx_err!a}')
+        finally:
+            # Hyprland closes its end after one reply: never reuse this socket
+            self.sock.close()
+            self.sock = None
 
-            # Check if the response is empty or not valid JSON
-            if not wdw_info_str.strip():
-                debug('No active window found or empty response from Hyprland IPC.')
-                return {"wm_class": "hypr_no_window", "wm_name": "hypr_no_window", "wndw_ctxt_error": False}
-
-            window_info: dict   = json.loads(wdw_info_str) # Type hint for VSCode "get()" highlight
-            self.wm_class       = window_info.get("class", "hypr-context-error")
-            self.wm_name        = window_info.get("title", "hypr-context-error")
-            return {"wm_class": self.wm_class, "wm_name": self.wm_name, "wndw_ctxt_error": False}
-
-        except json.JSONDecodeError as json_err:
-            debug(f'No active window found or empty response from Hyprland IPC.\n\t{json_err}')
-            return {"wm_class": "hyprIPC_no_window", "wm_name": "hyprIPC_no_window", "wndw_ctxt_error": False}
-        except (socket.error, OSError) as ctx_err:
-            error(f'ERROR: Problem getting window context via Hyprland IPC socket:\n\t{ctx_err}')
-            # Close the socket
-            if self.sock:
-                self.sock.close()
-                self.sock = None  # Mark it as None so it will be re-opened on the next run
-            return NO_CONTEXT_WAS_ERROR
-
-    def get_active_wdw_ctx_hypr_shell(self):
-        """Get Hyprland window context using shell commands (will perform poorly)."""
-        if not self.hyprctl_cmd:
-            error(f'ERROR: Hyprland context fallback failed: "hyprctl" not found.')
-            return NO_CONTEXT_WAS_ERROR
+        if len(response) > self._MAX_IPC_REPLY_BYTES:
+            return self._report_problem('reply size',
+                f'Hyprland IPC socket {path!a} sent a reply of more than '
+                f'{self._MAX_IPC_REPLY_BYTES} bytes, the limit; it is not used.')
+        wdw_info_str            = response.decode('utf-8', 'replace')
         try:
-            cmd_lst = [self.hyprctl_cmd, '-j', 'activewindow']
-            result = subprocess.run(cmd_lst, stdout=PIPE, stderr=PIPE, text=True, check=True)
-            wdw_info_str        = result.stdout
-            window_info: dict   = json.loads(wdw_info_str) # Type hint for VSCode "get()" highlight
-            self.wm_class       = window_info.get("class", "hypr-context-error")
-            self.wm_name        = window_info.get("title", "hypr-context-error")
-            debug(f'CTX_HYPR: Using shell command (hyprctl) for window context (FALLBACK!).', ctx='CX')
-            return {"wm_class": self.wm_class, "wm_name": self.wm_name, "wndw_ctxt_error": False}
-        except json.JSONDecodeError as json_err:
-            debug(f'No active window found or empty response from "hyprctl".\n\t{json_err}')
-            return {"wm_class": "hyprctl_no_window", "wm_name": "hyprctl_no_window", "wndw_ctxt_error": False}
-        except subprocess.CalledProcessError as proc_err:
-            error(f"ERROR: Problem getting window context with hyprctl:\n\t{proc_err}")
-            return NO_CONTEXT_WAS_ERROR
+            window_info         = json.loads(wdw_info_str)
+        except (ValueError, RecursionError):
+            # RecursionError: nested deeper than the parser's recursion limit
+            window_info         = None
+        if not isinstance(window_info, dict):
+            # Empty, cut off, not JSON ('unknown request' from a Hyprland that
+            # rejects the request), too deeply nested, or JSON that is not an object
+            shown = wdw_info_str if len(wdw_info_str) <= 80 else wdw_info_str[:80] + '...'
+            return self._report_problem('reply',
+                f'Hyprland IPC socket {path!a} sent a reply that is not a usable JSON object '
+                f'({len(response)} bytes): {shown!a}')
+
+        if self.problem_kind is not None:
+            info(f'CTX_HYPR: Window context from Hyprland IPC socket {path!a} works again.')
+            self.problem_kind = None
+        if self.first_run:
+            debug(f'CTX_HYPR: Using IPC socket {path!a} for window context.', ctx='CX')
+            self.first_run = False
+
+        if "class" not in window_info:
+            # '{}' is Hyprland's answer when no window has focus
+            debug('CTX_HYPR: No active window reported by Hyprland IPC.', ctx='CX')
+            return self._NO_WINDOW
+        self.wm_class           = window_info.get("class")
+        self.wm_name            = window_info.get("title", "hypr-context-error")
+        return {"wm_class": self.wm_class, "wm_name": self.wm_name, "wndw_ctxt_error": False}
 
     def get_window_context(self):
         """Return window context to KeyContext"""
-        # return self.get_active_wdw_ctx_hypr_ipc()
-        return self.get_active_wdw_ctx_hyprpy()
+        return self.get_active_wdw_ctx_hypr_ipc()
 
 
 class Wl_KWin_WindowContext(WindowContextProviderInterface):

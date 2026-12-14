@@ -44,7 +44,7 @@ Supported standalone, with no Toshy components (the keymapper queries these dire
 
 - **X11/Xorg sessions** (any window manager, via `Xlib`)
 - **Sway** (via `i3ipc`)
-- **Hyprland** (via `hyprpy`)
+- **Hyprland** (via its IPC command socket)
 - **Pantheon** (via D-Bus queries to the DE's own Gala WM)
 
 Requiring Toshy components (D-Bus services, shell extensions, or KWin scripts that feed window context to the keymapper's providers):
