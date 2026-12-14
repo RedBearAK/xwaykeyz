@@ -1065,6 +1065,16 @@ def on_mod_key(keystate: Keystate, ctx):
             suspend_or_resuspend_keys(  suspend_timeout,
                                         is_override=rule is not None)
 
+    # The suspend window a modifier's press opened ends when the last pressed
+    # modifier is released, by whichever branch above. A bind holder's or a
+    # spent modifier's release does not resume, and the window's timer would
+    # outlive the gesture: the next modifier press, perhaps in another
+    # application, would join the old window under its timeout instead of
+    # opening its own. No modifier is left pressed, so nothing goes out here.
+    if action.is_released and is_suspended() and none_pressed():
+        debug("end of the suspend window: the last modifier was released")
+        resume_keys()
+
     # A modifier bound away from the output (sticky) produces no output
     # events of its own until the bind ends: a repeat sent here would put it
     # on the output beside its bound key, where nothing lifts it again.
