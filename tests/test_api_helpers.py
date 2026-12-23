@@ -2,7 +2,7 @@ import warnings
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
-from evdev.ecodes import EV_KEY, EV_SYN
+from evdev.ecodes import EV_SYN
 from evdev.events import InputEvent
 from lib.api import *
 from lib.uinput_stub import UInputStub
@@ -184,58 +184,3 @@ def test_unicode_keystrokes():
     assert [    Key.CAPSLOCK, C("Shift-Ctrl-U"),
                 Key.KEY_1, Key.KEY_0, Key.F, Key.A, Key.D,
                 Key.ENTER, Key.CAPSLOCK   ] == out
-
-
-import tempfile
-import os
-
-class UInputTextSimulator(UInputStub):
-    def __init__(self):
-        super().__init__()
-        self.temp_file = tempfile.NamedTemporaryFile(delete=False, mode='w+', encoding='utf-8')
-
-    def write(self, type, code, value):
-        super().write(type, code, value)
-        if type == EV_KEY and value == 1:  # Only on key press
-            char = self.key_to_char(code)
-            if char:
-                self.temp_file.write(char)
-                self.temp_file.flush()
-
-    def key_to_char(self, code):
-        # This needs to be populated with the actual key code to character mappings
-        return {
-            # Example key mappings; these should match the key codes defined in evdev.ecodes
-            30: 'a',  # KEY_A
-            48: 'b',  # KEY_B
-            # Add mappings for all keys necessary for your tests
-        }.get(code, '')
-
-    def read_output(self):
-        self.temp_file.seek(0)
-        return self.temp_file.read()
-
-    def cleanup(self):
-        self.temp_file.close()
-        os.unlink(self.temp_file.name)
-
-    def close(self):
-        super().close()
-        self.cleanup()
-
-
-async def test_to_US_keystrokes_output():
-    _out = UInputTextSimulator()
-    setup_uinput(_out)  # Assuming setup_uinput configures the system to use this stub
-
-    # Simulate key events
-    press(Key.LEFT_CTRL)  # These need to be awaited if they are async
-    press(Key.J)
-    release(Key.J)
-    release(Key.LEFT_CTRL)
-
-    expected_text = "iloveu"
-    actual_text = _out.read_output()
-    assert actual_text == expected_text, f"Expected '{expected_text}', got '{actual_text}'"
-
-    _out.close()
