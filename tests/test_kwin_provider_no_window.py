@@ -9,7 +9,7 @@ That is a state without window context: keys pass through, one line is logged wh
 and one when it ends, and there is one D-Bus call per query. A reply without 'has_window' comes
 from an older service: its fields are used as they are, and one error line tells of it.
 
-No D-Bus is used: the bus, the interface and the clock are fakes. The replies hold the types of
+No D-Bus is used: the bus and the interface are fakes. The replies hold the types of
 dbus-python where that is installed.
 """
 __version__ = '20261225'
@@ -43,10 +43,8 @@ MISSING = ('error',
            "Update Toshy so that both match, then restart its services.")
 
 
-def ended(seconds):
-    return ('info',
-            f"KWIN_DBUS_CTX: The Toshy KWin D-Bus service has a window now, {seconds} s after "
-            "the first key press without one. Keys are remapped.")
+ENDED = ('info',
+         "KWIN_DBUS_CTX: The Toshy KWin D-Bus service has a window now. Keys are remapped.")
 
 
 class FakeDBusException(Exception):
@@ -80,15 +78,12 @@ KATE_CONTEXT    = context('org.kde.kate', 'notes.txt')
 
 
 class Bench:
-    """The real provider on a fake bus: GetActiveWindow gives the next answer of the list, and
-    each call moves the clock by the next of the uneven steps."""
-    STEPS = (3, 0.25, 41.5, 1, 7)
+    """The real provider on a fake bus: GetActiveWindow gives the next answer of the list."""
 
     def __init__(self, monkeypatch):
         self.answers        = []
         self.proxies        = 0         # get_object calls, from the end of __init__ on
         self.queries        = 0
-        self.now            = 5200.0
         self.lines          = []        # (level, text), without the debug lines
 
         fake_dbus           = types.ModuleType('dbus')
@@ -100,7 +95,6 @@ class Bench:
         monkeypatch.setitem(sys.modules, 'dbus', fake_dbus)
         monkeypatch.setitem(sys.modules, 'dbus.exceptions', fake_exceptions)
         monkeypatch.setattr(wc_mod, 'dbus', fake_dbus)
-        monkeypatch.setattr(wc_mod, 'time', types.SimpleNamespace(monotonic=lambda: self.now))
         monkeypatch.setattr(wc_mod, 'debug', lambda *args, **kwargs: None)
         for level in ('info', 'warn', 'error'):
             monkeypatch.setattr(wc_mod, level, self.recorder(level))
@@ -117,7 +111,6 @@ class Bench:
         return object()
 
     def GetActiveWindow(self):
-        self.now += self.STEPS[self.queries % len(self.STEPS)]
         self.queries += 1
         answer = self.answers.pop(0)
         if isinstance(answer, BaseException):
@@ -152,7 +145,7 @@ def test_state_begins_again_in_the_session(bench):
             provider = bench.provider
             assert (provider.wm_class, provider.wm_name, provider.res_name) == (None,) * 3
     # From the first query without a window to the one with it: 0.25 + 41.5 + 1 s, then 41.5 s
-    assert bench.lines == [STARTED, ended(42), STARTED, ended(41)]
+    assert bench.lines == [STARTED, ENDED, STARTED, ENDED]
     assert (bench.queries, bench.proxies) == (8, 0)
 
 
@@ -168,7 +161,7 @@ def test_older_service_without_the_field(bench):
     assert bench.ask(NO_WINDOW) == NO_CONTEXT_WAS_ERROR
     assert bench.ask(OLDER_KATE) == KATE_CONTEXT
     assert bench.ask(older_placeholder) == context('NO_DATA', 'NO_DATA')
-    assert bench.lines == [MISSING, STARTED, MISSING, ended(3)]
+    assert bench.lines == [MISSING, STARTED, MISSING, ENDED]
     assert bench.ask(FIREFOX) == MAIL_CONTEXT
     assert bench.ask(OLDER_KATE) == KATE_CONTEXT
     assert bench.lines[4:] == [MISSING]
