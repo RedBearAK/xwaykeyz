@@ -956,12 +956,13 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
     # about 0.3 ms against a stand-in server; Hyprland answers from its event loop
     # between frames, so 200 ms leaves a busy compositor a dozen 60 Hz frames.
     _IPC_TIMEOUT_SECONDS = 0.2
-    # Seconds after Hyprland did not answer (a query timed out, or its socket
-    # refused the connection or had a full connection queue) during which the
-    # provider answers with the error context at once, without touching the
-    # socket. A hung compositor then costs one timeout per back-off period, not
-    # one per key press. (A missing socket file costs about 60 microseconds per
-    # query and needs no back-off.)
+    # Seconds after Hyprland did not answer (a query ran out of time, or its
+    # socket refused the connection) during which the provider answers with the
+    # error context at once, without touching the socket. A hung compositor then
+    # costs one timeout per back-off period, not one per key press. A connection
+    # queue that is full for a moment is no reason: see
+    # _connect_within_deadline(). (A missing socket file costs about 60
+    # microseconds per query and needs no back-off.)
     _IPC_BACKOFF_SECONDS = 3.0
     # Longest reply used, in bytes; a longer one is unusable, like one that is
     # not JSON. A native Wayland title fits in one wire message of a few
@@ -1030,9 +1031,10 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
         """
         Return a new socket connected to the first command socket path that
         accepts, and that path. Raises _HyprlandNotAnswering when a socket
-        file exists but refuses the connection, has a full connection queue
-        or does not connect in time (and none accepts); OSError naming every
-        path tried otherwise ('found' only when no socket file exists at all).
+        file exists but refuses the connection (and none accepts) or does not
+        connect in time; OSError naming every path tried otherwise ('found'
+        only when no socket file exists at all). A full connection queue is
+        waited out until the query's time, which all paths share, is over.
         """
         missing = []
         failures = []
@@ -1041,8 +1043,7 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
         for path in self._socket_paths(signature):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                self._set_remaining_timeout(sock)
-                sock.connect(path)
+                _connect_within_deadline(sock, path, self._set_remaining_timeout)
                 return sock, path
             except socket.timeout:
                 sock.close()
@@ -1052,11 +1053,9 @@ class Wl_Hyprland_WindowContext(WindowContextProviderInterface):
                 sock.close()
                 if conn_err.errno in (errno.ENOENT, errno.ENOTDIR):
                     missing.append(path)
-                elif conn_err.errno in (errno.ECONNREFUSED, errno.EAGAIN, errno.EWOULDBLOCK):
+                elif conn_err.errno == errno.ECONNREFUSED:
                     if not_answering is None:
-                        cause = ('connection refused' if conn_err.errno == errno.ECONNREFUSED
-                                 else 'its connection queue is full')
-                        not_answering = f'Hyprland is not answering on {path!a} ({cause})'
+                        not_answering = f'Hyprland is not answering on {path!a} (connection refused)'
                 else:
                     failures.append(f'{path!a} ({(conn_err.strerror or str(conn_err))!a})')
         if not_answering:
