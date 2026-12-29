@@ -4,11 +4,15 @@ tests/test_gnome_own_extension.py
 The GNOME window context provider with Toshy's own shell extension, 'window-info@toshy.app':
 
 - It is asked first, with one D-Bus call; while it answers, nothing else is asked.
-- Its 'keyboard' value gives the overview and the shell's dialogs a class of their own.
+- Its 'keyboard' value gives the overview and the shell's dialogs, menus and notifications a
+  class of their own. Without that value, the shell's 'OverviewActive' is read as well.
 - When it doesn't answer, the provider goes on as without it. While another extension answers,
   it is asked again after OWN_EXT_RETRY_SECONDS and then used again, although the other one
   still works. While nothing answers, it is asked at each query.
-- The log tells when it is used, when another one takes over, and why it doesn't answer.
+- A call without a reply (the shell is stuck or gone) ends the query: nothing else is asked.
+- A value of the wrong type counts as missing; no reply makes the provider raise.
+- The log tells when it is used, when another one takes over, and why it doesn't answer. The
+  error block about no extension answering is not shown while the screen is locked.
 
 No D-Bus is used: the bus and the interfaces are fakes, and so is the clock.
 """
@@ -31,12 +35,23 @@ WINDOWSEXT  = 'org.gnome.Shell.Extensions.WindowsExt'
 FOCUSED     = 'org.gnome.shell.extensions.FocusedWindow'
 PROPERTIES  = 'org.freedesktop.DBus.Properties'
 EXTENSIONS  = 'org.gnome.Shell.Extensions'
+LOCKSCREEN  = 'org.gnome.ScreenSaver'
 
 XREMAP_REPLY = '{"wm_class": "org.gnome.Nautilus", "title": "Home"}'
 
 
 class FakeDBusException(Exception):
     """In place of dbus.exceptions.DBusException"""
+
+    def __init__(self, text, name='org.freedesktop.DBus.Error.UnknownMethod'):
+        super().__init__(text)
+        self.name = name
+
+    def get_dbus_name(self):
+        return self.name
+
+
+NO_REPLY = FakeDBusException('Did not receive a reply', 'org.freedesktop.DBus.Error.NoReply')
 
 
 def context(wm_class, wm_name):
@@ -48,15 +63,19 @@ def own_reply(keyboard='window'):
 
 
 class FakeInterface:
-    """One interface of the shell: a method answers from bench.answers, or fails without one."""
+    """One interface of the shell: a method answers from bench.answers, or fails without one
+    or with the exception that is there."""
 
     def __init__(self, bench, name):
         self.bench, self.name = bench, name
 
     def __getattr__(self, method):
-        def call(*args):
+        def call(*args, timeout=None):
             self.bench.calls.append(self.name)
+            self.bench.timeouts[self.name] = timeout
             answer = self.bench.answers.get(self.name)
+            if isinstance(answer, Exception):
+                raise answer
             if answer is None:
                 raise FakeDBusException('Object does not exist at path')
             return answer
@@ -67,6 +86,7 @@ class Bench:
     def __init__(self, monkeypatch):
         self.answers    = {PROPERTIES: False, EXTENSIONS: {'state': 2.0}}
         self.calls      = []        # interface names, in the order they were asked
+        self.timeouts   = {}        # interface name -> seconds given with its last call
         self.lines      = []        # (level, text), without the debug lines
         self.now        = 700.0
 
@@ -97,6 +117,11 @@ class Bench:
         return self.provider.get_window_context(), self.calls
 
 
+    def blocks(self):
+        """How many error blocks about no extension answering were shown."""
+        return sum('No compatible GNOME Shell extension' in text for _, text in self.lines)
+
+
 @pytest.fixture
 def bench(monkeypatch):
     return Bench(monkeypatch)
@@ -106,23 +131,38 @@ def bench(monkeypatch):
     ('window',      context('org.gnome.Nautilus', 'Documents')),
     ('overview',    context('gnome-shell-overview', 'gnome-shell-overview')),
     ('dialog',      context('gnome-shell-dialog', 'gnome-shell-dialog')),
-    ('menu',        context('org.gnome.Nautilus', 'Documents')),
+    ('menu',        context('gnome-shell-menu', 'gnome-shell-menu')),
+    ('notification', context('gnome-shell-notification', 'gnome-shell-notification')),
     ('shell',       context('org.gnome.Nautilus', 'Documents')),
-    ('',            context('org.gnome.Nautilus', 'Documents')),
     ('lectern',     context('org.gnome.Nautilus', 'Documents')),     # a later extension's value
 ])
 def test_one_call_answers_all(bench, keyboard, expected):
-    bench.answers.update({OWN: own_reply(keyboard), XREMAP: XREMAP_REPLY})
+    """'OverviewActive' is true here and not read: the extension's word counts."""
+    bench.answers.update({OWN: own_reply(keyboard), XREMAP: XREMAP_REPLY, PROPERTIES: True})
     assert bench.ask() == (expected, [OWN])
+
+
+@pytest.mark.parametrize('no_owner', [
+    {'keyboard': ''}, {}, {'keyboard': 7}, {'keyboard': ['overview']}, {'keyboard': None}])
+@pytest.mark.parametrize('overview_active, expected', [
+    (True,          context('gnome-shell-overview', 'gnome-shell-overview')),
+    (False,         context('kitty', 'top')),
+    (None,          context('kitty', 'top')),       # a shell without the property
+])
+def test_without_keyboard_the_shell_is_asked(bench, no_owner, overview_active, expected):
+    bench.answers.update({OWN: dict({'class': 'kitty', 'title': 'top'}, **no_owner),
+                          XREMAP: XREMAP_REPLY, PROPERTIES: overview_active})
+    assert bench.ask() == (expected, [OWN, PROPERTIES])
 
 
 @pytest.mark.parametrize('reply, expected', [
     ({'class': 'kitty', 'keyboard': 'window'},  context('kitty', '')),      # title not readable
-    ({'class': 'kitty', 'title': 'top'},        context('kitty', 'top')),
     ({'title': 'top', 'keyboard': 'dialog'},    context('gnome-shell-dialog', 'gnome-shell-dialog')),
-    ({},                                        context('', '')),
+    ({'keyboard': 'shell'},                     context('', '')),
+    ({'class': 7, 'title': ['top'], 'keyboard': 'window'},      context('', '')),
+    ({'class': 'kitty', 'title': None, 'keyboard': 'window'},   context('kitty', '')),
 ])
-def test_missing_keys(bench, reply, expected):
+def test_missing_and_wrong_values(bench, reply, expected):
     bench.answers[OWN] = reply
     assert bench.ask() == (expected, [OWN])
 
@@ -173,12 +213,60 @@ def test_nothing_answers_then_own_extension_at_once(bench):
     assert bench.ask() == (context('org.gnome.Nautilus', 'Documents'), [OWN])
 
 
+def test_no_reply_ends_the_query(bench):
+    """The others run in the same shell, so they are not waited for as well. Toshy's own is asked
+    again at the next key, and when it is gone for good, the others take over."""
+    bench.answers.update({OWN: own_reply(), XREMAP: XREMAP_REPLY})
+    bench.ask()
+    bench.answers[OWN] = NO_REPLY
+    for _ in range(3):
+        assert bench.ask() == (NO_CONTEXT_WAS_ERROR, [OWN])
+    assert 0 < bench.timeouts[OWN] <= 1
+    assert bench.blocks() == 0
+    bench.answers[OWN] = own_reply('notification')
+    assert bench.ask()[0] == context('gnome-shell-notification', 'gnome-shell-notification')
+    del bench.answers[OWN]
+    assert bench.ask()[0] == context('org.gnome.Nautilus', 'Home')
+
+
+def test_no_error_block_while_locked(bench):
+    bench.answers.update({OWN: own_reply(), LOCKSCREEN: True})
+    bench.ask()
+    del bench.answers[OWN]
+    for _ in range(60):
+        assert bench.ask()[0] == NO_CONTEXT_WAS_ERROR
+    assert bench.blocks() == 0
+    bench.answers[LOCKSCREEN] = False           # unlocked, and still nothing answers
+    bench.ask()
+    assert bench.blocks() == 1
+
+
+def test_error_block_ends_when_locked_later(bench):
+    """No extension at all: the block repeats as before, and stops while the screen is locked."""
+    for _ in range(60):
+        bench.ask()
+    before = bench.blocks()
+    assert before >= 3
+    bench.answers[LOCKSCREEN] = True
+    for _ in range(60):
+        bench.ask()
+    assert bench.blocks() == before
+
+
+@pytest.mark.parametrize('no_state', [None, NO_REPLY])
+def test_error_block_when_lock_state_is_unknown(bench, no_state):
+    bench.answers[LOCKSCREEN] = no_state
+    assert bench.ask()[0] == NO_CONTEXT_WAS_ERROR
+    assert bench.blocks() == 1
+
+
 @pytest.mark.parametrize('ext_info, words', [
     ({'state': 1.0}, 'does not answer'), ({'state': 2.0}, 'switched off'),
     ({'state': 3.0}, 'failed to load'), ({'state': 4.0}, 'does not support this GNOME version'),
     ({'state': 6.0}, 'not switched on'), ({'state': 98.0}, 'state 98.0'),
     ({}, 'not installed'), ({'state': 'odd'}, 'does not tell'), ({'uuid': 'x'}, 'does not tell'),
-    (None, 'does not tell'),
+    ({'state': float('inf')}, 'does not tell'), (['state'], 'does not tell'),
+    (None, 'does not tell'), (NO_REPLY, 'does not tell'),
 ])
 def test_reason_in_the_error_lines(bench, ext_info, words):
     bench.answers[EXTENSIONS] = ext_info
@@ -188,7 +276,7 @@ def test_reason_in_the_error_lines(bench, ext_info, words):
     assert words in reason
 
 
-@pytest.mark.parametrize('reply', ['text', 7, ['class', 'title']])
+@pytest.mark.parametrize('reply', ['text', 7, ['class', 'title'], True, ()])
 def test_unusable_reply_counts_as_no_answer(bench, reply):
     bench.answers.update({OWN: reply, XREMAP: XREMAP_REPLY})
     assert bench.ask()[0] == context('org.gnome.Nautilus', 'Home')

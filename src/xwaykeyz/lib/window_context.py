@@ -1333,6 +1333,14 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
     # While another extension answers, the pause before Toshy's own is asked again
     OWN_EXT_RETRY_SECONDS       = 3
 
+    # The longest wait for an answer of Toshy's own extension (seconds). It takes a millisecond
+    # or two; the keyboard is not read meanwhile, and libdbus would wait 25 s.
+    OWN_EXT_TIMEOUT_SECONDS     = 1.0
+
+    # What Toshy's own extension names as having the keyboard in place of the focused window,
+    # and that gets a class of its own: 'gnome-shell-overview' and so on
+    SHELL_KEYBOARD_OWNERS       = ('overview', 'dialog', 'menu', 'notification')
+
     # What the shell's states of an extension mean ('state' of GetExtensionInfo, the same
     # numbers from GNOME 3.32 on)
     EXTENSION_STATES = {
@@ -1356,6 +1364,12 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         self.iface_own_ext          = dbus.Interface(proxy_own_ext, "app.toshy.GnomeWindowInfo")
         self.own_ext_retry_at       = None      # monotonic time; None: ask at the next query
         self.own_ext_in_use         = False
+
+        # The lock screen's object is on the shell's own connection in every GNOME from 3.32 on.
+        # It is missing where the shell can't lock, hence no introspection here either.
+        proxy_screen_shield         = session_bus.get_object("org.gnome.Shell",
+                                                "/org/gnome/ScreenSaver", introspect=False)
+        self.iface_screen_shield    = dbus.Interface(proxy_screen_shield, "org.gnome.ScreenSaver")
 
         path_focused_wdw            = "/org/gnome/shell/extensions/FocusedWindow"
         obj_focused_wdw             = "org.gnome.shell.extensions.FocusedWindow"
@@ -1422,14 +1436,16 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
 
         While the Activities overview is open, the extensions still name the
         window that had focus before it, so the overview gets its own context.
-        Toshy's own extension tells of the overview itself.
+        Toshy's own extension tells of the overview itself, and of the shell's
+        dialogs, menus and notifications.
         """
 
         if self.own_ext_retry_at is None or time.monotonic() >= self.own_ext_retry_at:
             context = self.get_own_ext_context()
             if context is not None:
                 self.own_ext_retry_at = None
-                self.dbus_err_cnt = 0
+                if not context["wndw_ctxt_error"]:
+                    self.dbus_err_cnt = 0
                 return context
             self.own_ext_retry_at = time.monotonic() + self.OWN_EXT_RETRY_SECONDS
 
@@ -1476,6 +1492,12 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         self.own_ext_in_use = False
         self.own_ext_retry_at = None        # nothing answers in its place: ask it each time
 
+        if self.dbus_err_cnt == 0 and self.is_screen_locked():
+            # The shell switches the extensions off while the screen is locked. The count stays
+            # at zero, so a failure after the unlock shows the error at once.
+            debug("SHELL_EXT: Screen is locked, no extension answers", ctx='CX')
+            return NO_CONTEXT_WAS_ERROR
+
         if self.dbus_err_cnt >= self.max_dbus_err_cnt:
             # Start a new round; the next failure (count zero) shows the error.
             # Showing it here as well printed the block twice in a row.
@@ -1491,12 +1513,16 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         return NO_CONTEXT_WAS_ERROR
 
     def get_own_ext_context(self):
-        """The context from Toshy's own extension, or None when it doesn't answer.
+        """The context from Toshy's own extension, or None when others are to be asked.
         One call tells the window and who gets the next key press ('keyboard')."""
         try:
-            window_info = self.iface_own_ext.GetWindowInfo()
+            window_info = self.iface_own_ext.GetWindowInfo(timeout=self.OWN_EXT_TIMEOUT_SECONDS)
         except self.DBusException as dbus_err:
             debug(f"SHELL_EXT: No answer from '{self.ext_uuid_own}':\n\t{dbus_err}", ctx='CX')
+            if self.is_no_reply(dbus_err):
+                # The shell itself is stuck, or just ended. The other extensions run in it too
+                # and would be waited for much longer, so this key goes without a context.
+                return NO_CONTEXT_WAS_ERROR
             return None
         if not isinstance(window_info, dict):
             debug(f"SHELL_EXT: Unusable answer from '{self.ext_uuid_own}'", ctx='CX')
@@ -1506,27 +1532,51 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
             self.own_ext_in_use = True
             info(f"SHELL_EXT: Using extension '{self.ext_uuid_own}' for window context.")
 
-        # A key that the extension could not read is missing from its answer
-        keyboard = str(window_info.get('keyboard', ''))
+        keyboard = self.reply_text(window_info, 'keyboard')
         debug(f"SHELL_EXT: '{self.ext_uuid_own}' answered, keyboard: '{keyboard}'", ctx='CX')
-        if keyboard in ('overview', 'dialog'):
+        if not keyboard and self.is_overview_active():
+            # A GNOME where the extension can't tell who has the keyboard
+            keyboard = 'overview'
+        if keyboard in self.SHELL_KEYBOARD_OWNERS:
             # The shell has the keyboard, while the window named is still the one behind
             wm_class = wm_name = f"gnome-shell-{keyboard}"
         else:
-            # 'window', the short-lived 'menu' and 'shell' (Alt+Tab), or a value not known here
-            wm_class = str(window_info.get('class', ''))
-            wm_name = str(window_info.get('title', ''))
+            # 'window', 'shell' (Alt+Tab and the like), nothing, or a value not known here
+            wm_class = self.reply_text(window_info, 'class')
+            wm_name = self.reply_text(window_info, 'title')
         return {"wm_class": wm_class, "wm_name": wm_name, "wndw_ctxt_error": False}
+
+    @staticmethod
+    def reply_text(window_info, key):
+        """A text of the extension's answer. The extension leaves out what it could not read;
+        that, and a value that is no text, gives an empty one."""
+        value = window_info.get(key)
+        return str(value) if isinstance(value, str) else ''
+
+    @staticmethod
+    def is_no_reply(dbus_err):
+        """Whether a call ended without a reply: its time ran out, or the shell went away."""
+        get_name = getattr(dbus_err, 'get_dbus_name', None)
+        return callable(get_name) and get_name() == 'org.freedesktop.DBus.Error.NoReply'
 
     def own_ext_state(self):
         """What the shell says about Toshy's own extension, for a log line."""
         try:
-            ext_info = self.iface_shell_exts.GetExtensionInfo(self.ext_uuid_own)
+            ext_info = self.iface_shell_exts.GetExtensionInfo(self.ext_uuid_own,
+                                                        timeout=self.OWN_EXT_TIMEOUT_SECONDS)
             if not ext_info:
                 return "it is not installed, or was installed after this login"
             return self.EXTENSION_STATES.get(int(ext_info['state']), f"state {ext_info['state']}")
-        except (self.DBusException, KeyError, TypeError, ValueError):
+        except (self.DBusException, KeyError, TypeError, ValueError, OverflowError):
             return "the shell does not tell its state"
+
+    def is_screen_locked(self):
+        """Whether the shell's lock screen is up; a failed read counts as not locked."""
+        try:
+            return bool(self.iface_screen_shield.GetActive(timeout=self.OWN_EXT_TIMEOUT_SECONDS))
+        except self.DBusException as dbus_err:
+            debug(f"SHELL_EXT: Could not ask whether the screen is locked:\n\t{dbus_err}", ctx='CX')
+            return False
 
     def is_overview_active(self):
         """Read the shell's 'OverviewActive' property; a failed read counts as not active."""
