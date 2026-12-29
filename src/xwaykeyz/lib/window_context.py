@@ -617,7 +617,7 @@ class Wl_Polo_WindowContext(WindowContextProviderInterface):
         service's log when the placeholder app_id comes from a service without that entry;
         on the first occurrence, when the reason changes, and as a reminder when the count of
         further lookups with the same reason reaches max_problem_repeat (15 at first, then a
-        random 12 to 17 each time, as the GNOME provider does). One line when it is available again.
+        random 12 to 17 each time). One line when it is available again.
         The returned context is not changed, so general remapping keeps working.
         """
         problem = window_info_dct.get('problem', '')
@@ -1337,6 +1337,9 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
     # or two; the keyboard is not read meanwhile, and libdbus would wait 25 s.
     OWN_EXT_TIMEOUT_SECONDS     = 1.0
 
+    # While no extension answers, the pause before the error about it is shown again
+    ERROR_REMINDER_SECONDS      = 600
+
     # What Toshy's own extension names as having the keyboard in place of the focused window,
     # and that gets a class of its own: 'gnome-shell-overview' and so on
     SHELL_KEYBOARD_OWNERS       = ('overview', 'dialog', 'menu', 'notification')
@@ -1395,8 +1398,9 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
 
         self.last_good_ext_uuid     = None
         self.cycle_count            = 0
-        self.dbus_err_cnt           = 0
-        self.max_dbus_err_cnt       = 15
+        # Monotonic time of the last error about no extension answering; None: not shown since
+        # an extension answered
+        self.all_failed_shown_at    = None
 
         self.ext_uuid_own           = 'window-info@toshy.app'
         self.ext_uuid_focused_wdw   = 'focused-window-dbus@flexagoon.com'
@@ -1445,7 +1449,7 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
             if context is not None:
                 self.own_ext_retry_at = None
                 if not context["wndw_ctxt_error"]:
-                    self.dbus_err_cnt = 0
+                    self.all_failed_shown_at = None
                 return context
             self.own_ext_retry_at = time.monotonic() + self.OWN_EXT_RETRY_SECONDS
 
@@ -1479,7 +1483,7 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
             else:
                 # No exceptions were thrown, so this extension is now the preferred one
                 self.last_good_ext_uuid = extension_uuid
-                self.dbus_err_cnt = 0
+                self.all_failed_shown_at = None
                 debug(f"SHELL_EXT: Using UUID '{self.last_good_ext_uuid}' for window context", ctx='CX')
                 if self.own_ext_in_use:
                     self.own_ext_in_use = False
@@ -1492,23 +1496,16 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         self.own_ext_in_use = False
         self.own_ext_retry_at = None        # nothing answers in its place: ask it each time
 
-        if self.dbus_err_cnt == 0 and self.is_screen_locked():
-            # The shell switches the extensions off while the screen is locked. The count stays
-            # at zero, so a failure after the unlock shows the error at once.
-            debug("SHELL_EXT: Screen is locked, no extension answers", ctx='CX')
-            return NO_CONTEXT_WAS_ERROR
-
-        if self.dbus_err_cnt >= self.max_dbus_err_cnt:
-            # Start a new round; the next failure (count zero) shows the error.
-            # Showing it here as well printed the block twice in a row.
-            self.dbus_err_cnt = 0
-            self.max_dbus_err_cnt = randint(12, 17)
-        elif self.dbus_err_cnt == 0:
-            self.dbus_err_cnt += 1
-            self.show_error_all_exts_failed()
-        else:
-            self.dbus_err_cnt += 1
-            # Do not print error to avoid spamming the journal.
+        # The error is shown once, then as a reminder now and then, not with every key press
+        if (self.all_failed_shown_at is None
+                or time.monotonic() >= self.all_failed_shown_at + self.ERROR_REMINDER_SECONDS):
+            if self.is_screen_locked():
+                # The shell switches the extensions off while the screen is locked. This doesn't
+                # count as shown, so a failure after the unlock shows the error at once.
+                debug("SHELL_EXT: Screen is locked, no extension answers", ctx='CX')
+            else:
+                self.all_failed_shown_at = time.monotonic()
+                self.show_error_all_exts_failed()
 
         return NO_CONTEXT_WAS_ERROR
 
@@ -1571,7 +1568,9 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
             return "the shell does not tell its state"
 
     def is_screen_locked(self):
-        """Whether the shell's lock screen is up; a failed read counts as not locked."""
+        """Whether the shell's lock screen is up; a failed read counts as not locked. The shell
+        says so only when the lock screen's fade has ended. On GNOME 3.32, any input during the
+        fade cancels that, and it says 'not locked' for the whole lock."""
         try:
             return bool(self.iface_screen_shield.GetActive(timeout=self.OWN_EXT_TIMEOUT_SECONDS))
         except self.DBusException as dbus_err:
@@ -1596,18 +1595,18 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
         """Print out informative error about all shell extensions failing to respond."""
         own_ext_state = self.own_ext_state()
         if own_ext_state == self.EXTENSION_STATES[2]:
-            own_ext_state += " (all extensions are while the screen is locked)"
+            own_ext_state += ", or the screen is locked"
         print()
         error(  f'############################################################################')
         error(  f'SHELL_EXT: No compatible GNOME Shell extension responding via D-Bus.'
                 f'\n\t(Ignore this error if screen was locked/inactive at the time.)'
                 f'\n\tExtension \'{self.ext_uuid_own}\' comes with Toshy: {own_ext_state}.'
-                f'\n\tThese shell extensions are compatible with keyszer:'
-                f'\n\t  {self.ext_uuid_xremap} (supports pre-GNOME 41.x):'
+                f'\n\tThese other shell extensions work with xwaykeyz:'
+                f'\n\t  {self.ext_uuid_xremap} (GNOME 3.36 or later):'
                 f'\n\t    (https://extensions.gnome.org/extension/5060/xremap/)'
-                f'\n\t  {self.ext_uuid_windowsext}:'
+                f'\n\t  {self.ext_uuid_windowsext} (GNOME 41 or later):'
                 f'\n\t    (https://extensions.gnome.org/extension/4974/window-calls-extended/)'
-                f'\n\t  {self.ext_uuid_focused_wdw}:'
+                f'\n\t  {self.ext_uuid_focused_wdw} (GNOME 43 or later):'
                 f'\n\t    (https://extensions.gnome.org/extension/5592/focused-window-d-bus/)')
         error(  f'Install "Extension Manager" from Flathub to manage GNOME Shell extensions')
         error(  f'############################################################################\n')

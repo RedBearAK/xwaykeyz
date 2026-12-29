@@ -6,7 +6,7 @@ When the service has no window information it answers with placeholders (and,
 in newer services, a 'problem' entry). The provider then logs an error line on
 the first occurrence, when the reason changes, and as a reminder when the count
 of further lookups with the same reason reaches a threshold (15, then re-rolled
-with randint(12, 17) as the GNOME provider does), and one line when window
+with randint(12, 17)), and one line when window
 information is available again.
 The returned context is unchanged, so general remapping keeps working.
 

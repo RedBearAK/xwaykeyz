@@ -12,7 +12,8 @@ The GNOME window context provider with Toshy's own shell extension, 'window-info
 - A call without a reply (the shell is stuck or gone) ends the query: nothing else is asked.
 - A value of the wrong type counts as missing; the provider never raises on a reply.
 - The log tells when it is used, when another one takes over, and why it doesn't answer. The
-  error block about no extension answering is not shown while the screen is locked.
+  error block about no extension answering is shown once, then every ERROR_REMINDER_SECONDS
+  until one answers, and not while the shell says that the screen is locked.
 
 No D-Bus is used: the bus and the interfaces are fakes, and so is the clock.
 """
@@ -21,6 +22,7 @@ __version__ = '20261229'
 import os
 import sys
 import types
+import itertools
 
 import pytest
 
@@ -227,17 +229,6 @@ def test_nothing_answers_then_own_extension_at_once(bench):
     assert bench.ask() == (context('org.gnome.Nautilus', 'Documents'), [OWN])
 
 
-def test_an_answer_ends_the_failure(bench):
-    """The next failure is a new one: its error block comes at once, not some keys later."""
-    for blocks in (1, 2, 3):
-        for _ in range(blocks):                     # 1, 2 and 3 failing keys, one block each time
-            bench.ask()
-        assert bench.blocks() == blocks
-        bench.answers[OWN] = own_reply()
-        bench.ask()
-        del bench.answers[OWN]
-
-
 def test_no_takeover_line_after_everything_failed(bench):
     """As after an unlock where only the other extension comes back: the error block has told
     already that Toshy's own doesn't answer."""
@@ -281,23 +272,79 @@ def test_no_error_block_while_locked(bench):
     assert bench.blocks() == 1
 
 
-def test_error_block_ends_when_locked_later(bench):
-    """No extension at all: the block repeats as before, and stops while the screen is locked."""
-    for _ in range(60):
-        bench.ask()
-    before = bench.blocks()
-    assert before >= 3
+# Seconds between keys: bursts, a pause, a longer one, and a repeat out of order
+RHYTHM = (0.2, 0.1, 7.3, 0.1, 41.0, 0.3, 0.2, 118.5, 3.7, 0.1)
+
+
+def type_for(bench, seconds):
+    """Press keys in that rhythm for so long; at which seconds the error block was shown."""
+    start, shown = bench.now, []
+    for pause in itertools.cycle(RHYTHM):
+        if bench.now + pause - start > seconds:
+            return shown
+        bench.now += pause
+        before = bench.blocks()
+        assert bench.ask()[0] == NO_CONTEXT_WAS_ERROR
+        shown += [bench.now - start] * (bench.blocks() - before)
+
+
+def test_error_block_once_then_a_reminder(bench):
+    """As when the password is typed while the shell doesn't tell of the lock. The lock state is
+    asked for only when a block is due."""
+    bench.answers[LOCKSCREEN] = False
+    first, second, third = type_for(bench, 1500)
+    assert first == pytest.approx(RHYTHM[0])
+    longest = max(RHYTHM)                           # to the first key after the ten minutes
+    assert 600 <= second - first <= 600 + longest and 600 <= third - second <= 600 + longest
+    shown_at = bench.provider.all_failed_shown_at
+    for now, asked in ((599.9, False), (600.0, True), (600.1, False)):
+        bench.now = shown_at + now
+        assert (LOCKSCREEN in bench.ask()[1]) == asked
+    assert bench.blocks() == 4
+
+
+@pytest.mark.parametrize('interface, reply', [(OWN, own_reply()), (XREMAP, XREMAP_REPLY)])
+def test_each_outage_has_its_block(bench, interface, reply):
+    """An answer from any extension ends the outage, however short the time since the block."""
+    for keys in (3, 1, 40, 2):
+        before = bench.blocks()
+        for _ in range(keys):
+            bench.now += 0.3
+            bench.ask()
+        assert bench.blocks() == before + 1
+        bench.answers[interface] = reply
+        assert not bench.ask()[0]['wndw_ctxt_error']
+        del bench.answers[interface]
+
+
+def test_overview_and_missing_reply_do_not_end_the_outage(bench):
+    bench.ask()
+    bench.answers[PROPERTIES] = True
+    assert bench.ask()[0]['wm_class'] == 'gnome-shell-overview'
+    bench.answers.update({PROPERTIES: False, OWN: NO_REPLY})
+    bench.now += 4
+    assert bench.ask() == (NO_CONTEXT_WAS_ERROR, [OWN])
+    del bench.answers[OWN]
+    bench.ask()
+    assert bench.blocks() == 1
+
+
+def test_no_reminder_while_locked(bench):
+    """Locked while no extension answers: a due reminder waits for the unlock."""
+    assert len(type_for(bench, 300)) == 1
     bench.answers[LOCKSCREEN] = True
-    for _ in range(60):
-        bench.ask()
-    assert bench.blocks() == before
+    assert type_for(bench, 2000) == []
+    bench.answers[LOCKSCREEN] = False
+    assert type_for(bench, 400) == pytest.approx([RHYTHM[0]])
 
 
 @pytest.mark.parametrize('no_state', [None, NO_REPLY])
 def test_error_block_when_lock_state_is_unknown(bench, no_state):
     bench.answers[LOCKSCREEN] = no_state
-    assert bench.ask()[0] == NO_CONTEXT_WAS_ERROR
+    assert LOCKSCREEN in bench.ask()[1]
     assert bench.blocks() == 1
+    assert type_for(bench, 400) == []
+    assert LOCKSCREEN not in bench.calls            # and it is not asked again at each key
 
 
 @pytest.mark.parametrize('ext_info, words', [
@@ -314,7 +361,7 @@ def test_reason_in_the_error_lines(bench, ext_info, words):
     [reason] = [line for _, text in bench.lines for line in text.splitlines()
                 if 'comes with Toshy' in line]
     assert words in reason
-    assert ('while the screen is locked' in reason) == (words == 'switched off')
+    assert ('or the screen is locked' in reason) == (words == 'switched off')
 
 
 @pytest.mark.parametrize('reply', ['text', 7, ['class', 'title'], True, ()])
