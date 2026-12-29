@@ -18,7 +18,7 @@ make a key press disappear or make matching raise.
   long non-ASCII title used to be cut at 1024 bytes inside a character),
   parses it once and decodes it leniently; a reply that is not a JSON object,
   is nested too deeply or is over 256 KiB is an error, '{}' is no window, a
-  socket that refuses or has a full queue takes the back-off, and problems
+  socket that refuses or whose queue stays full takes the back-off, and problems
   are logged when they change, with outside values through ascii().
 - The dispatch guard's first-failure message says the event was dropped,
   not that dispatch is disabled until a restart.
@@ -1598,7 +1598,7 @@ def test_hyprland_ipc_failed_log_is_tried_again():
 
 def test_hyprland_ipc_refusing_or_full_socket_takes_the_back_off():
     """A socket file whose server never accepts (connection queue of one) is
-    'not answering' and takes the back-off, once its queue is full too; a
+    'not answering' and takes the back-off, also once its queue is full; a
     socket file nobody listens on is refused, also 'not answering'; only no
     socket file at all is 'not found'."""
     work = short_socket_folder()
@@ -1625,8 +1625,8 @@ def test_hyprland_ipc_refusing_or_full_socket_takes_the_back_off():
         details = [log[0] for _, log in lines]
         assert all(len(log) == 1 for _, log in lines), lines
         assert 'did not answer in time' in details[0], details
-        # Once the queue is full, connect fails at once and names the path
-        full = [line for line in details if 'its connection queue is full' in line]
+        # Once the queue is full, connecting takes all of the time and names the path
+        full = [line for line in details if 'no connection within 50 ms' in line]
         assert full and all('Hyprland is not answering on' in line and sock_path in line
                             for line in full), details
         assert not any('No Hyprland command socket' in line for line in details), details
