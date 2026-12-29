@@ -43,7 +43,7 @@ The keymapper needs to know the focused window's application class and title to 
 Supported standalone, with no Toshy components (the keymapper queries these directly):
 
 - **X11/Xorg sessions** (any window manager, via `Xlib`)
-- **Sway** (via `i3ipc`)
+- **Sway** (via its IPC socket)
 - **Hyprland** (via its IPC command socket)
 - **Pantheon** (via D-Bus queries to the DE's own Gala WM)
 
