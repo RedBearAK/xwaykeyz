@@ -1345,7 +1345,7 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
     # numbers from GNOME 3.32 on)
     EXTENSION_STATES = {
         1: "it is on, but does not answer",
-        2: "it is switched off (all extensions are while the screen is locked)",
+        2: "it is switched off",
         3: "it failed to load",
         4: "it does not support this GNOME version",
         6: "it is installed, but not switched on",
@@ -1594,11 +1594,14 @@ class Wl_GNOME_WindowContext(WindowContextProviderInterface):
 
     def show_error_all_exts_failed(self):
         """Print out informative error about all shell extensions failing to respond."""
+        own_ext_state = self.own_ext_state()
+        if own_ext_state == self.EXTENSION_STATES[2]:
+            own_ext_state += " (all extensions are while the screen is locked)"
         print()
         error(  f'############################################################################')
         error(  f'SHELL_EXT: No compatible GNOME Shell extension responding via D-Bus.'
                 f'\n\t(Ignore this error if screen was locked/inactive at the time.)'
-                f'\n\tExtension \'{self.ext_uuid_own}\' comes with Toshy: {self.own_ext_state()}.'
+                f'\n\tExtension \'{self.ext_uuid_own}\' comes with Toshy: {own_ext_state}.'
                 f'\n\tThese shell extensions are compatible with keyszer:'
                 f'\n\t  {self.ext_uuid_xremap} (supports pre-GNOME 41.x):'
                 f'\n\t    (https://extensions.gnome.org/extension/5060/xremap/)'

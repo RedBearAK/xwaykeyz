@@ -10,7 +10,7 @@ The GNOME window context provider with Toshy's own shell extension, 'window-info
   it is asked again after OWN_EXT_RETRY_SECONDS and then used again, although the other one
   still works. While nothing answers, it is asked at each query.
 - A call without a reply (the shell is stuck or gone) ends the query: nothing else is asked.
-- A value of the wrong type counts as missing; no reply makes the provider raise.
+- A value of the wrong type counts as missing; the provider never raises on a reply.
 - The log tells when it is used, when another one takes over, and why it doesn't answer. The
   error block about no extension answering is not shown while the screen is locked.
 
@@ -66,13 +66,14 @@ class FakeInterface:
     """One interface of the shell: a method answers from bench.answers, or fails without one
     or with the exception that is there."""
 
-    def __init__(self, bench, name):
-        self.bench, self.name = bench, name
+    def __init__(self, bench, proxy, name):
+        self.bench, self.proxy, self.name = bench, proxy, name
 
     def __getattr__(self, method):
         def call(*args, timeout=None):
             self.bench.calls.append(self.name)
             self.bench.timeouts[self.name] = timeout
+            self.bench.requests[self.name] = (*self.proxy, method, *args)
             answer = self.bench.answers.get(self.name)
             if isinstance(answer, Exception):
                 raise answer
@@ -87,6 +88,8 @@ class Bench:
         self.answers    = {PROPERTIES: False, EXTENSIONS: {'state': 2.0}}
         self.calls      = []        # interface names, in the order they were asked
         self.timeouts   = {}        # interface name -> seconds given with its last call
+        self.requests   = {}        # interface name -> what its last call was addressed to:
+                                    # bus name, object path, introspect, method, arguments
         self.lines      = []        # (level, text), without the debug lines
         self.now        = 700.0
 
@@ -95,7 +98,7 @@ class Bench:
         fake_exceptions.DBusException = FakeDBusException
         fake_dbus.exceptions = fake_exceptions
         fake_dbus.SessionBus = lambda: self
-        fake_dbus.Interface = lambda proxy, name: FakeInterface(self, name)
+        fake_dbus.Interface = lambda proxy, name: FakeInterface(self, proxy, name)
         monkeypatch.setitem(sys.modules, 'dbus', fake_dbus)
         monkeypatch.setitem(sys.modules, 'dbus.exceptions', fake_exceptions)
         monkeypatch.setattr(wc_mod, 'dbus', fake_dbus)
@@ -109,13 +112,12 @@ class Bench:
         return lambda *args, **kwargs: self.lines.append((level, ' '.join(map(str, args))))
 
     def get_object(self, bus_name, object_path, introspect=True):
-        return object()
+        return bus_name, object_path, introspect
 
     def ask(self):
         """One query: its context, and the interfaces it asked."""
         self.calls = []
         return self.provider.get_window_context(), self.calls
-
 
     def blocks(self):
         """How many error blocks about no extension answering were shown."""
@@ -140,6 +142,18 @@ def test_one_call_answers_all(bench, keyboard, expected):
     """'OverviewActive' is true here and not read: the extension's word counts."""
     bench.answers.update({OWN: own_reply(keyboard), XREMAP: XREMAP_REPLY, PROPERTIES: True})
     assert bench.ask() == (expected, [OWN])
+
+
+def test_what_is_called_and_how_long_it_may_take(bench):
+    """Nothing answers here, so the state of the extension and of the lock screen are asked too."""
+    bench.ask()
+    shell = 'org.gnome.Shell'
+    assert bench.requests[OWN] == (shell, '/app/toshy/GnomeWindowInfo', False, 'GetWindowInfo')
+    assert bench.requests[LOCKSCREEN] == (shell, '/org/gnome/ScreenSaver', False, 'GetActive')
+    assert bench.requests[EXTENSIONS] == (shell, '/org/gnome/Shell', True, 'GetExtensionInfo',
+                                          'window-info@toshy.app')
+    for interface in (OWN, LOCKSCREEN, EXTENSIONS):
+        assert bench.timeouts[interface] == 1.0, interface
 
 
 @pytest.mark.parametrize('no_owner', [
@@ -182,7 +196,7 @@ def test_back_to_own_extension_while_another_answers(bench):
     assert bench.ask()[1] == [OWN]                      # and stays with it
     assert [level for level, _ in bench.lines] == ['info', 'warn', 'info']
     assert "'window-info@toshy.app' stopped answering" in bench.lines[1][1]
-    assert "Using 'xremap@k0kubun.com' until it answers" in bench.lines[1][1]
+    assert "it is switched off. Using 'xremap@k0kubun.com' until it answers" in bench.lines[1][1]
 
 
 def test_never_there_costs_one_failed_call_in_a_while(bench):
@@ -213,6 +227,33 @@ def test_nothing_answers_then_own_extension_at_once(bench):
     assert bench.ask() == (context('org.gnome.Nautilus', 'Documents'), [OWN])
 
 
+def test_an_answer_ends_the_failure(bench):
+    """The next failure is a new one: its error block comes at once, not some keys later."""
+    for blocks in (1, 2, 3):
+        for _ in range(blocks):                     # 1, 2 and 3 failing keys, one block each time
+            bench.ask()
+        assert bench.blocks() == blocks
+        bench.answers[OWN] = own_reply()
+        bench.ask()
+        del bench.answers[OWN]
+
+
+def test_no_takeover_line_after_everything_failed(bench):
+    """As after an unlock where only the other extension comes back: the error block has told
+    already that Toshy's own doesn't answer."""
+    bench.answers[OWN] = own_reply()
+    bench.ask()
+    del bench.answers[OWN]
+    bench.ask()
+    bench.answers[XREMAP] = XREMAP_REPLY
+    assert bench.ask()[0] == context('org.gnome.Nautilus', 'Home')
+    assert [text for level, text in bench.lines if level == 'warn'] == []
+    bench.now += 3.1
+    bench.answers[OWN] = own_reply()
+    bench.ask()
+    assert len([text for level, text in bench.lines if level == 'info']) == 2   # in use again
+
+
 def test_no_reply_ends_the_query(bench):
     """The others run in the same shell, so they are not waited for as well. Toshy's own is asked
     again at the next key, and when it is gone for good, the others take over."""
@@ -221,7 +262,6 @@ def test_no_reply_ends_the_query(bench):
     bench.answers[OWN] = NO_REPLY
     for _ in range(3):
         assert bench.ask() == (NO_CONTEXT_WAS_ERROR, [OWN])
-    assert 0 < bench.timeouts[OWN] <= 1
     assert bench.blocks() == 0
     bench.answers[OWN] = own_reply('notification')
     assert bench.ask()[0] == context('gnome-shell-notification', 'gnome-shell-notification')
@@ -274,6 +314,7 @@ def test_reason_in_the_error_lines(bench, ext_info, words):
     [reason] = [line for _, text in bench.lines for line in text.splitlines()
                 if 'comes with Toshy' in line]
     assert words in reason
+    assert ('while the screen is locked' in reason) == (words == 'switched off')
 
 
 @pytest.mark.parametrize('reply', ['text', 7, ['class', 'title'], True, ()])
