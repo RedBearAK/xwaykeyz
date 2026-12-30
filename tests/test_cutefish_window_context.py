@@ -19,6 +19,7 @@ import json
 import time
 import types
 import shutil
+import tempfile
 import subprocess
 
 import pytest
@@ -194,6 +195,13 @@ def test_unknown_form_gives_no_context_and_one_line(bench, answer):
     assert 'works again' in bench.lines[1][1]
 
 
+def test_control_characters_in_a_title(bench):
+    answer = json.dumps([dict(DESKTOP, title='one#two'), dict(EDITOR, title='three', active=False), TERMINAL])
+    for character in ('\t', '\n', '\x01'):
+        assert bench.ask(answer.replace('#', character)) == context('cutefish-terminal', 'Terminal')
+    assert bench.lines == []
+
+
 @pytest.mark.parametrize('answer', [None, 7, b'[]', ['[]']], ids=['nothing', 'number', 'bytes', 'list'])
 def test_answer_that_is_no_text(bench, monkeypatch, answer):
     monkeypatch.setattr(bench, 'call_blocking', lambda *args, **kwargs: answer)
@@ -268,7 +276,9 @@ def private_bus(monkeypatch, tmp_path):
     if not shutil.which('dbus-daemon'):
         pytest.skip("no 'dbus-daemon' here")
     # A session bus without service files, so nothing can be started through it
-    config = '<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen>' \
+    # Its socket gets a folder of its own: the path of 'tmp_path' can be too long for one
+    socket_dir = tempfile.mkdtemp(prefix='bus-')
+    config = f'<busconfig><type>session</type><listen>unix:dir={socket_dir}</listen>' \
              '<policy context="default"><allow user="*"/><allow send_destination="*" eavesdrop="true"/>' \
              '<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>'
     config_path = tmp_path / 'private_bus.conf'
@@ -303,6 +313,7 @@ def private_bus(monkeypatch, tmp_path):
             child.kill()
             child.wait(10)
             child.stdout.close()
+        shutil.rmtree(socket_dir)
 
 
 def test_real_bus_without_the_service(private_bus):

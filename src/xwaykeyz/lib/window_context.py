@@ -1173,9 +1173,9 @@ class Wl_Cutefish_WindowContext(WindowContextProviderInterface):
 
     Asks the compositor's window debug service on D-Bus for its list of windows, at each query,
     and takes the active one. Nothing else tells which window is active there, but this service is
-    meant for debugging and may change or go away without notice. So its answer is checked in full,
-    and any other form than the one known is an error, never a guess. Only 'ListWindows' is ever
-    called: the service can also move windows and press keys.
+    meant for debugging and may change or go away without notice. So what is used
+    of its answer is checked, and any other form than the one known is an error, never a guess.
+    'ListWindows' is the only one of its methods called: it can also move windows and press keys.
 
     get_window_context() is where a supported interface can go in front of this one.
     """
@@ -1304,7 +1304,8 @@ class Wl_Cutefish_WindowContext(WindowContextProviderInterface):
         if len(answer) > cls.MAX_ANSWER_CHARS:
             raise _CutefishWindowsUnusable(f'more than {cls.MAX_ANSWER_CHARS} characters')
         try:
-            windows = json.loads(answer)
+            # Not strict: a tab or a line break in some window's title is no reason to refuse all
+            windows = json.loads(answer, strict=False)
         except (ValueError, RecursionError):
             # RecursionError: nested deeper than the parser's recursion limit
             raise _CutefishWindowsUnusable('not JSON') from None
