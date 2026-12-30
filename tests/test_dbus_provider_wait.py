@@ -3,7 +3,7 @@
 tests/test_dbus_provider_wait.py
 
 The window context providers that need a D-Bus service (Pantheon, COSMIC, Polo, wlroots, KWin,
-Cinnamon) wait for it in their constructor, before any input device is grabbed, trying again
+Cinnamon, Cutefish) wait for it in their constructor, before any input device is grabbed, trying again
 for as long as it takes: the wait has no limit, so a session whose service comes up late still
 gets remapping. They all go through window_context.wait_for_dbus_object. It tries again every
 0.25 s for the first 5 s of the wait, so a service that owns its bus name a moment after the
@@ -758,6 +758,9 @@ PROVIDERS = [
      'the Toshy KWin D-Bus service', 'iface_toshy_svc', 'org.toshy.Plasma'),
     (window_context.Wl_Cinnamon_WindowContext, 'org.Cinnamon', '/app/toshy/ToshyFocusedWindow',
      'the Cinnamon shell', 'iface_toshy_focused_wdw', 'app.toshy.ToshyFocusedWindow'),
+    # Asks by bus name and keeps no interface
+    (window_context.Wl_Cutefish_WindowContext, 'org.cutefish.WindowDebug1',
+     '/org/cutefish/WindowDebug1', "the window debug service of Cutefish's compositor", None, None),
 ]
 
 
@@ -786,7 +789,8 @@ def test_each_provider_goes_through_the_wait(wait_env, monkeypatch, provider_cla
     provider = provider_class()
     assert bus.calls == [(bus_name, object_path)] * 6
     assert fake_time.pauses == _pauses_asked(5)
-    assert getattr(provider, iface_attr) == ('interface', bus.answer, iface_name)
+    if iface_attr:
+        assert getattr(provider, iface_attr) == ('interface', bus.answer, iface_name)
     where = f"'{bus_name}' (object '{object_path}')"
     capital_desc = service_desc[:1].upper() + service_desc[1:]
     assert recorder.normal() == [
